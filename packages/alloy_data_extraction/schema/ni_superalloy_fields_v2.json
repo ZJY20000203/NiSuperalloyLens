@@ -1,0 +1,441 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Nickel-based superalloy extraction V2",
+  "description": "Normalized extraction from one paper’s supplied Markdown. Technical failures are errors, not empty successful results. Upstream metadata, join identifiers, and page locations are not produced by this extractor.",
+  "schema_version": "ni-superalloy-v2.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "paper",
+    "properties",
+    "creep",
+    "processing"
+  ],
+  "properties": {
+    "paper": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alloy_name",
+        "category",
+        "category_evidence",
+        "crystal_structure",
+        "crystal_structure_evidence",
+        "composition_source",
+        "composition_note",
+        "notes",
+        "composition_reported",
+        "elements_wt",
+        "composition_basis",
+        "sum_reported_wt",
+        "ni_derived_wt",
+        "sum_total_wt",
+        "ni_basis",
+        "closure_status",
+        "composition_notes"
+      ],
+      "properties": {
+        "alloy_name": {
+          "type": "string",
+          "description": "Designation of the primary studied alloy."
+        },
+        "category": {
+          "type": "string",
+          "description": "Original evidence type, not the publisher’s article label.",
+          "enum": [
+            "experimental",
+            "computational",
+            "combined",
+            "review",
+            "unclear"
+          ]
+        },
+        "category_evidence": {
+          "type": "string",
+          "description": "Contiguous source quote, with whitespace and HTML display text normalized. No inferred page location."
+        },
+        "crystal_structure": {
+          "type": "string",
+          "description": "Explicitly reported crystal structure.",
+          "enum": [
+            "FCC",
+            "BCC",
+            "BCC+FCC",
+            "other",
+            "unclear"
+          ]
+        },
+        "crystal_structure_evidence": {
+          "type": "string",
+          "description": "Contiguous source quote, with whitespace and HTML display text normalized. No inferred page location."
+        },
+        "composition_source": {
+          "type": "string",
+          "description": "Location type, not a page number.",
+          "enum": [
+            "table",
+            "text",
+            "figure",
+            "none"
+          ]
+        },
+        "composition_note": {
+          "type": "string",
+          "description": "Context for tables listing more than one alloy."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Extracted source ambiguities."
+        },
+        "composition_reported": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "element",
+              "value",
+              "unit",
+              "evidence"
+            ],
+            "properties": {
+              "element": {
+                "type": "string",
+                "description": "Element symbol."
+              },
+              "value": {
+                "type": [
+                  "number",
+                  "string",
+                  "null"
+                ],
+                "description": "Source value prior to conversion, preserving ranges and balance markers."
+              },
+              "unit": {
+                "type": "string",
+                "description": "Printed source unit."
+              },
+              "evidence": {
+                "type": "string",
+                "description": "Contiguous source quote, with whitespace and HTML display text normalized. No inferred page location."
+              }
+            }
+          }
+        },
+        "elements_wt": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "Convertible element mass percentages. Never rescale a wt% total to close it."
+        },
+        "composition_basis": {
+          "type": "string",
+          "description": "Unit basis of source composition. ppm and ppb mean mass-based trace units.",
+          "enum": [
+            "wt%",
+            "at%",
+            "ppm",
+            "ppb",
+            "mixed",
+            "unknown"
+          ]
+        },
+        "sum_reported_wt": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Sum of reported values after valid unit conversion and without any balance component.",
+          "unit": "wt%"
+        },
+        "ni_derived_wt": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Derived Ni only when an explicit and unambiguous balance statement supports it; otherwise null.",
+          "unit": "wt%"
+        },
+        "sum_total_wt": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Sum of available values including any supported balance component.",
+          "unit": "wt%"
+        },
+        "ni_basis": {
+          "type": "string",
+          "description": "Whether Ni was reported numerically, reported as balance, or absent.",
+          "enum": [
+            "reported",
+            "balance_stated",
+            "absent"
+          ]
+        },
+        "closure_status": {
+          "type": "string",
+          "description": "Closed: resolved total in [97, 103]; partial: smaller or unresolved total; over: total above 103; not applicable: no mass-basis data. Totals over 130 are not accepted.",
+          "enum": [
+            "closed",
+            "open_partial",
+            "over",
+            "not_applicable"
+          ]
+        },
+        "composition_notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Conversions and unresolved composition issues."
+        }
+      }
+    },
+    "properties": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "property",
+          "value",
+          "unit",
+          "test_temperature_C",
+          "test_temperature_text",
+          "temperature_class",
+          "alloy_variant",
+          "test_type",
+          "strain_rate",
+          "atmosphere",
+          "evidence"
+        ],
+        "properties": {
+          "property": {
+            "type": "string",
+            "description": "Measured strength, elongation to fracture, or hardness.",
+            "enum": [
+              "UTS",
+              "YS",
+              "El",
+              "hardness"
+            ]
+          },
+          "value": {
+            "type": "number"
+          },
+          "unit": {
+            "type": "string",
+            "description": "UTS/YS: MPa; El: %; hardness: explicitly reported scale or stress unit."
+          },
+          "test_temperature_C": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Temperature for this condition, only when specified numerically.",
+            "unit": "°C"
+          },
+          "test_temperature_text": {
+            "type": "string",
+            "description": "Stated temperature label; no numeric default for room temperature."
+          },
+          "temperature_class": {
+            "type": "string",
+            "description": "RT: explicit RT label or 15–35 °C; otherwise elevated, subambient, or unspecified.",
+            "enum": [
+              "RT",
+              "elevated",
+              "subambient",
+              "unspecified"
+            ]
+          },
+          "alloy_variant": {
+            "type": "string",
+            "description": "Alloy or specimen variant for this condition, if stated."
+          },
+          "test_type": {
+            "type": "string",
+            "description": "Test method.",
+            "enum": [
+              "tensile",
+              "compression",
+              "hardness",
+              "other"
+            ]
+          },
+          "strain_rate": {
+            "type": "string",
+            "description": "Printed strain rate as text."
+          },
+          "atmosphere": {
+            "type": "string",
+            "description": "Reported test or process atmosphere."
+          },
+          "evidence": {
+            "type": "string",
+            "description": "Contiguous source quote, with whitespace and HTML display text normalized. No inferred page location."
+          }
+        }
+      }
+    },
+    "creep": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "alloy_variant",
+          "test_temperature_C",
+          "stress_MPa",
+          "pressure_MPa",
+          "rupture_time_h",
+          "min_creep_rate_per_h",
+          "elongation_pct",
+          "atmosphere",
+          "evidence"
+        ],
+        "properties": {
+          "alloy_variant": {
+            "type": "string",
+            "description": "Alloy or specimen variant for this condition, if stated."
+          },
+          "test_temperature_C": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Temperature for this condition, only when specified numerically.",
+            "unit": "°C"
+          },
+          "stress_MPa": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Applied load stress.",
+            "unit": "MPa"
+          },
+          "pressure_MPa": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Actual confining pressure, not applied load stress.",
+            "unit": "MPa"
+          },
+          "rupture_time_h": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Time to rupture. A row requires rupture time or minimum creep rate.",
+            "unit": "h"
+          },
+          "min_creep_rate_per_h": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Minimum/secondary creep strain rate.",
+            "unit": "1/h"
+          },
+          "elongation_pct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Reported rupture or creep elongation.",
+            "unit": "%"
+          },
+          "atmosphere": {
+            "type": "string",
+            "description": "Reported test or process atmosphere."
+          },
+          "evidence": {
+            "type": "string",
+            "description": "Contiguous source quote, with whitespace and HTML display text normalized. No inferred page location."
+          }
+        }
+      }
+    },
+    "processing": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "step",
+          "temperature_C",
+          "time_h",
+          "cooling",
+          "atmosphere",
+          "pressure_MPa",
+          "detail",
+          "evidence"
+        ],
+        "properties": {
+          "step": {
+            "type": "string",
+            "description": "One row per distinct process step, in reported order.",
+            "enum": [
+              "solution_treatment",
+              "aging",
+              "homogenization",
+              "annealing",
+              "hip",
+              "forging",
+              "rolling",
+              "sintering",
+              "melting",
+              "am_build",
+              "quenching",
+              "other"
+            ]
+          },
+          "temperature_C": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Temperature for this condition, only when specified numerically.",
+            "unit": "°C"
+          },
+          "time_h": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Step duration.",
+            "unit": "h"
+          },
+          "cooling": {
+            "type": "string",
+            "description": "Stated cooling method or rate."
+          },
+          "atmosphere": {
+            "type": "string",
+            "description": "Reported test or process atmosphere."
+          },
+          "pressure_MPa": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Actual process pressure, e.g. for HIP.",
+            "unit": "MPa"
+          },
+          "detail": {
+            "type": "string",
+            "description": "Short supporting detail about the step."
+          },
+          "evidence": {
+            "type": "string",
+            "description": "Contiguous source quote, with whitespace and HTML display text normalized. No inferred page location."
+          }
+        }
+      }
+    }
+  }
+}

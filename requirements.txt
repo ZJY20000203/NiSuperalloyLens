@@ -1,0 +1,3 @@
+requests
+python-dotenv
+-e ./packages/alloy_data_extraction
