@@ -43,19 +43,15 @@ def search_scopus_page(native_query: str, *, year_from: int | None, year_to: int
 
 
 def scopus_search_params(native_query: str, year_from: int | None = None, year_to: int | None = None) -> dict[str, str]:
-    """Query-side parameters for a year range.
-
-    Both bounds are sent as Scopus's documented `date` parameter (e.g. date=2015-2025) and
-    the query text is left unchanged. A single bound falls back to a PUBYEAR clause.
-    """
+    """Build Scopus search parameters with year filtering.
+    Use the `date` parameter for both bounds; fall back to PUBYEAR for a single bound."""
     if year_from and year_to:
-        # Scopus rejects a degenerate range such as 2024-2024; a single year is sent as 2024.
+        # Scopus rejects identical start-end ranges; use a single year instead.
         span = str(year_from) if year_from == year_to else f"{year_from}-{year_to}"
         return {"query": native_query, "date": span}
     query = native_query
     if "PUBYEAR" not in query.upper():
-        # Parenthesise first: NOT binds to the next clause, so a year restriction appended
-        # after "AND NOT ..." can end up inside the negation.
+        # Wrap query in parentheses to avoid PUBYEAR being captured by NOT.
         if year_from:
             query = f"({native_query}) AND PUBYEAR > {year_from - 1}"
         elif year_to:
@@ -64,29 +60,31 @@ def scopus_search_params(native_query: str, year_from: int | None = None, year_t
 
 
 def fill_abstract(record: dict, session: requests.Session | None = None, timeout: float = 20.0) -> dict:
-    """Fill `abstract` for one Scopus record from the Abstract Retrieval API.
-
-    The Search API does not return abstracts. Keyed by DOI; the key stays in the
-    header. Leaves the record unchanged when there is no DOI, no key, or the call
-    fails (screening then sees an empty abstract, which the rubric treats as gray).
-    """
+    """Look up a missing abstract by DOI; keep any document type returned with it."""
     if record.get("abstract") or not record.get("doi") or not ELSEVIER_API_KEY:
         return record
     try:
         resp = (session or requests).get(ABSTRACT_URL.format(doi=record["doi"]), headers=_headers(), timeout=timeout)
         if resp.status_code != 200:
             return record
-        core = resp.json().get("abstracts-retrieval-response", {}).get("coredata", {})
-        text = (core.get("dc:description") or "").strip()
+        core = _object(_object(resp.json().get("abstracts-retrieval-response")).get("coredata"))
+        text = _abstract_text(core.get("dc:description"))
         if text:
             record["abstract"] = text
-    except Exception:  # noqa: BLE001 - abstract is best-effort; never fail collection
+        _update_doc_type(record, core)
+    except Exception:
         pass
     return record
 
 
 def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _update_doc_type(record: dict, core: dict) -> None:
+    detail_type = records.scopus_doc_type(core.get("subtype"), core.get("subtypeDescription"))
+    if detail_type:
+        record["doc_type"] = records.merge_doc_types(record.get("doc_type"), detail_type)
 
 
 def _abstract_text(value) -> str:
@@ -154,12 +152,7 @@ def _cover_date(value) -> str:
 
 
 def enrich_by_eid(record: dict) -> dict:
-    """Fill gaps in a raw Scopus record in place using one Abstract Retrieval request.
-
-    The caller selects and caches records. Missing credentials or EID, request
-    failures, and inconsistent identifiers leave the input unchanged. This does
-    not call the separate DOI-only fill_abstract fallback.
-    """
+    """Enrich a Scopus record by EID; skip on missing EID/key or mismatched identifiers."""
     eid = records.scopus_eid(record.get("eid"))
     if not eid or not ELSEVIER_API_KEY:
         return record
@@ -194,7 +187,8 @@ def enrich_by_eid(record: dict) -> dict:
         updates.update({key: url for key, url in _publisher_links(core, details).items()
                         if not _publisher_url(record.get(key))})
         record.update(updates)
-    except Exception:  # noqa: BLE001 - enrichment is best-effort; never fail collection
+        _update_doc_type(record, core)
+    except Exception:
         pass
     return record
 

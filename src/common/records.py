@@ -9,6 +9,18 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from src.common.urls import split_http_url
 
 SCHEMA_VERSION = 2
+EXCLUDED_DOC_TYPES = frozenset({'erratum', 'retracted', 'editorial', 'correction', 'corrigendum'})
+_DOC_TYPES = {
+    'article': 'article', 'originalpaper': 'article', 'original paper': 'article', 'article in press': 'article',
+    'book': 'book', 'chapter': 'book chapter', 'book chapter': 'book chapter',
+    'conference': 'conference', 'conference paper': 'conference', 'conference review': 'conference',
+    'data paper': 'data paper', 'letter': 'letter', 'note': 'note', 'preprint': 'preprint',
+    'review': 'review', 'reviewpaper': 'review', 'review paper': 'review', 'short survey': 'review',
+    'erratum': 'erratum', 'errata': 'erratum', 'editorial': 'editorial', 'correction': 'correction',
+    'corrigendum': 'corrigendum', 'corrigenda': 'corrigendum', 'retracted': 'retracted',
+    'retracted article': 'retracted', 'retraction': 'retracted', 'retraction notice': 'retracted',
+    'retraction note': 'retracted', 'retraction statement': 'retracted',
+}
 _SCOPUS_CODES = {
     'ar': 'article', 'ip': 'article', 're': 'review', 'sh': 'review', 'cp': 'conference',
     'ch': 'book chapter', 'bk': 'book', 'ed': 'editorial', 'le': 'letter', 'er': 'erratum',
@@ -23,6 +35,21 @@ def fingerprint(value) -> str:
 
 def clean_text(value) -> str:
     return value.strip() if isinstance(value, str) else ''
+
+
+def normalize_doc_type(value) -> str | None:
+    """Normalize exact structured labels only; never classify titles or abstracts."""
+    return _DOC_TYPES.get(' '.join(clean_text(value).casefold().split()))
+
+
+def merge_doc_types(*values) -> str | None:
+    """Explicit exclusions outrank other types; ties are independent of input order."""
+    kinds = (kind for value in values if (kind := normalize_doc_type(value)))
+    return max(kinds, key=lambda kind: (kind in EXCLUDED_DOC_TYPES, kind), default=None)
+
+
+def scopus_doc_type(subtype, description) -> str | None:
+    return merge_doc_types(_SCOPUS_CODES.get(clean_text(subtype).casefold()), description)
 
 
 def parse_doi(value) -> str:
@@ -85,19 +112,6 @@ def _links(row: dict) -> list[dict]:
     return [{'kind': kind, 'url': url} for url, kind in sorted(by_url.items(), key=lambda p: (p[1] != 'pdf', p[0]))]
 
 
-def doc_type(source: str, raw: dict) -> str:
-    if source == 'arxiv':
-        return 'preprint'
-    desc = clean_text(raw.get('subtype_description')).lower()
-    if desc:
-        for words, kind in ((('conference', 'proceeding'), 'conference'), (('review', 'survey'), 'review'), (('article',), 'article')):
-            if any(word in desc for word in words):
-                return kind
-        return desc
-    code = (clean_text(raw.get('subtype')) or clean_text(raw.get('doc_type'))).lower()
-    return _SCOPUS_CODES.get(code, code or 'unknown')
-
-
 def _access(value):
     if isinstance(value, bool):
         return value
@@ -120,9 +134,10 @@ def read_record(row: dict) -> dict:
     if not isinstance(sources, list):
         sources = [row.get('source_db')]
     result = {'paper_id': f'doi:{doi}' if doi else pid, 'title': clean_text(row.get('title')),
-              'abstract': clean_text(row.get('abstract')), 'sources': sorted({clean_text(s) for s in sources if clean_text(s)})}
+              'abstract': clean_text(row.get('abstract')), 'doc_type': normalize_doc_type(row.get('doc_type')),
+              'sources': sorted({clean_text(s) for s in sources if clean_text(s)})}
     values = {'authors': _authors(row.get('authors')), 'year': clean_text(str(row.get('year') or ''))[:4],
-              'journal': clean_text(row.get('journal')), 'doc_type': clean_text(row.get('doc_type')), 'links': _links(row)}
+              'journal': clean_text(row.get('journal')), 'links': _links(row)}
     result.update({key: val for key, val in values.items() if val})
     aliases = _scopus_aliases(row.get('aliases')) | _scopus_aliases([pid])
     aliases.discard(result['paper_id'])
@@ -135,6 +150,11 @@ def read_record(row: dict) -> dict:
 
 
 def normalize(raw: dict, source: str) -> dict:
+    doc_type = raw.get('doc_type')
+    if source == 'scopus':
+        doc_type = merge_doc_types(doc_type, scopus_doc_type(raw.get('subtype'), raw.get('subtype_description')))
+    elif source == 'arxiv':
+        doc_type = merge_doc_types(doc_type, 'preprint')
     doi = doi_for(raw)
     if doi:
         pid = f'doi:{doi}'
@@ -156,7 +176,7 @@ def normalize(raw: dict, source: str) -> dict:
         raw = {**raw, 'aliases': [f'scopus:{eid}']}
         if not doi:
             pid = f'scopus:{eid}'
-    return read_record({**raw, 'paper_id': pid, 'sources': [source], 'doc_type': doc_type(source, raw)})
+    return read_record({**raw, 'paper_id': pid, 'sources': [source], 'doc_type': doc_type})
 
 
 def merge_records(old: dict, new: dict) -> dict:
@@ -165,13 +185,14 @@ def merge_records(old: dict, new: dict) -> dict:
     if a['paper_id'] != b['paper_id']:
         raise ValueError('cannot merge different paper IDs')
     merged = dict(a)
+    merged['doc_type'] = merge_doc_types(a['doc_type'], b['doc_type'])
     merged['sources'] = sorted(set(a['sources']) | set(b['sources']))
     merged['links'] = [*a.get('links', []), *b.get('links', [])]
     merged['aliases'] = [*a.get('aliases', []), *b.get('aliases', [])]
-    for key in ('title', 'abstract', 'authors', 'year', 'journal', 'doc_type'):
+    for key in ('title', 'abstract', 'authors', 'year', 'journal'):
         vals = [row[key] for row in (a, b) if row.get(key)]
         if vals:
-            merged[key] = max(vals, key=lambda v: (v != 'unknown', len(v), tuple(v) if isinstance(v, list) else v))
+            merged[key] = max(vals, key=lambda v: (len(v), tuple(v) if isinstance(v, list) else v))
     access = [row['open_access'] for row in (a, b) if 'open_access' in row]
     if access:
         merged['open_access'] = any(access)

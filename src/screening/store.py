@@ -10,9 +10,16 @@ from pathlib import Path
 from tempfile import SpooledTemporaryFile
 
 
+def _read_outcome(encoded: str) -> dict:
+    outcome = json.loads(encoded)
+    if outcome.get("label") == "irrelevant":  # Keep old checkpoints reusable without rewriting them.
+        outcome["label"] = "exclude"
+    return outcome
+
+
 MAX_INT64 = 2**63 - 1  # SQLite INTEGER range
 _APPLICATION_ID = 0x5343524E  # SCRN
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _SCHEMA = (
     """CREATE TABLE profile (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -25,7 +32,9 @@ _SCHEMA = (
         batch_id TEXT NOT NULL UNIQUE,
         day TEXT NOT NULL,
         day_sequence INTEGER NOT NULL,
-        item_limit INTEGER NOT NULL CHECK (item_limit >= 0),
+        item_limit INTEGER CHECK (item_limit > 0),
+        year INTEGER,
+        workers INTEGER NOT NULL CHECK (workers > 0),
         UNIQUE (day, day_sequence)
     )""",
     """CREATE TABLE batch_items (
@@ -35,20 +44,25 @@ _SCHEMA = (
         input_hash TEXT NOT NULL,
         record_json TEXT NOT NULL,
         result_json TEXT,
-        status TEXT CHECK (status IN ('done', 'manual', 'failed')),
+        status TEXT CHECK (status IN ('done', 'failed')),
         result_sequence INTEGER,
         PRIMARY KEY (batch_id, position),
         UNIQUE (batch_id, paper_id)
     )""",
     """CREATE INDEX reusable_results
         ON batch_items (paper_id, input_hash, result_sequence DESC)
-        WHERE status IN ('done', 'manual')""",
-    """CREATE INDEX completed_judgments ON batch_items (paper_id) WHERE status = 'done'""",
+        WHERE status = 'done'""",
 )
+_STATUSES = ('done', 'failed')
 
 
 def is_positive_int64(value) -> bool:
     return type(value) is int and 1 <= value <= MAX_INT64
+
+
+def _validate_workers(workers) -> None:
+    if not is_positive_int64(workers):
+        raise ValueError('--screen-workers must be a positive 64-bit integer')
 
 
 def _json(value: object) -> str:
@@ -154,74 +168,50 @@ class Store:
                 raise ValueError('invalid screening profile metadata')
             return stored_identity, metadata
 
-    def new_batch(self, day: str, limit: int, items: Iterable[dict], *, workers: int | None = None) -> str:
+    def new_batch(self, day: str, items: Iterable[dict], *, workers: int, limit: int | None = None,
+                  year: int | None = None) -> str:
         """Register precisely the supplied items, in order, as one atomic batch."""
         db = self._connection
         if not isinstance(day, str) or not day.strip():
             raise ValueError('batch day must be a nonempty string')
-        if type(limit) is not int or limit < 0:
-            raise ValueError('batch limit must be a nonnegative integer')
-        if workers is not None:
-            self._validate_workers(workers)
-        # The iterable may use this store's cache. Exhaust it before taking a
-        # write lock, while spooling large candidate sets instead of retaining
-        # every serialized abstract in memory.
-        with SpooledTemporaryFile(max_size=2 * 1024 * 1024, mode='w+b') as staged:
-            seen = set()
-            for item in items:
-                paper_id, input_hash, record = item['paper_id'], item['input_hash'], item['record']
-                if not isinstance(paper_id, str) or not isinstance(input_hash, str):
-                    raise ValueError('paper_id and input_hash must be strings')
-                if not isinstance(record, dict):
-                    raise ValueError('batch item record must be a dict')
-                if paper_id in seen:
-                    raise ValueError(f'duplicate paper_id in batch: {paper_id!r}')
-                seen.add(paper_id)
-                staged.write((_json((paper_id, input_hash, _json(record))) + '\n').encode('utf-8'))
-            staged.seek(0)
-            with _transaction(db):
-                number, = db.execute(
-                    'SELECT COALESCE(MAX(day_sequence), 0) + 1 FROM batches WHERE day = ?', (day,)
-                ).fetchone()
-                batch_id = f'{day}_S{number}'
-                db.execute('INSERT INTO batches (batch_id, day, day_sequence, item_limit) VALUES (?, ?, ?, ?)',
-                           (batch_id, day, number, limit))
-                if workers is not None:
-                    self._write_batch_workers(db, batch_id, workers)
-                db.executemany(
-                    'INSERT INTO batch_items (batch_id, position, paper_id, input_hash, record_json) '
-                    'VALUES (?, ?, ?, ?, ?)',
-                    ((batch_id, position, *json.loads(line)) for position, line in enumerate(staged)),
-                )
+        if limit is not None and not is_positive_int64(limit):
+            raise ValueError('batch limit must be a positive integer')
+        _validate_workers(workers)
+        with _stage_items(items) as staged, _transaction(db):
+            number, = db.execute(
+                'SELECT COALESCE(MAX(day_sequence), 0) + 1 FROM batches WHERE day = ?', (day,)
+            ).fetchone()
+            batch_id = f'{day}_S{number}'
+            db.execute('INSERT INTO batches (batch_id, day, day_sequence, item_limit, year, workers) '
+                       'VALUES (?, ?, ?, ?, ?, ?)', (batch_id, day, number, limit, year, workers))
+            self._insert_items(batch_id, staged, start=0)
         return batch_id
 
-    @staticmethod
-    def _validate_workers(workers: int) -> None:
-        if not is_positive_int64(workers):
-            raise ValueError('--screen-workers must be a positive 64-bit integer')
+    def _insert_items(self, batch_id: str, staged: Iterable[bytes], *, start: int) -> None:
+        self._connection.executemany(
+            'INSERT INTO batch_items (batch_id, position, paper_id, input_hash, record_json) '
+            'VALUES (?, ?, ?, ?, ?)',
+            ((batch_id, position, *json.loads(line)) for position, line in enumerate(staged, start)),
+        )
 
-    @staticmethod
-    def _write_batch_workers(db: sqlite3.Connection, batch_id: str, workers: int) -> None:
-        # Additive table: older databases and export-only operations need no migration.
-        db.execute('''CREATE TABLE IF NOT EXISTS batch_runtime (
-            batch_id TEXT NOT NULL PRIMARY KEY REFERENCES batches (batch_id),
-            workers INTEGER NOT NULL CHECK (workers > 0)
-        )''')
-        db.execute('INSERT INTO batch_runtime (batch_id, workers) VALUES (?, ?) '
-                   'ON CONFLICT (batch_id) DO UPDATE SET workers = excluded.workers', (batch_id, workers))
+    def batch_settings(self, batch_id: str) -> dict:
+        """Return the saved limit, year and worker count of a batch."""
+        row = self._connection.execute(
+            'SELECT item_limit, year, workers FROM batches WHERE batch_id = ?', (batch_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError(f'unknown screening batch: {batch_id}')
+        return dict(zip(('limit', 'year', 'workers'), row))
 
-    def save_batch_workers(self, batch_id: str, workers: int) -> None:
-        self._validate_workers(workers)
+    def extend_batch(self, batch_id: str, items: Iterable[dict], *, workers: int, limit: int | None) -> None:
+        """Atomically append new items and save the effective settings after planning."""
+        _validate_workers(workers)
         db = self._connection
-        with _transaction(db):
-            self._write_batch_workers(db, batch_id, workers)
-
-    def batch_workers(self, batch_id: str) -> int | None:
-        db = self._connection
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'batch_runtime'").fetchone() is None:
-            return None
-        row = db.execute('SELECT workers FROM batch_runtime WHERE batch_id = ?', (batch_id,)).fetchone()
-        return None if row is None else row[0]
+        with _stage_items(items) as staged, _transaction(db):
+            start = self.batch_size(batch_id)
+            db.execute('UPDATE batches SET workers = ?, item_limit = ? WHERE batch_id = ?',
+                       (workers, limit, batch_id))
+            self._insert_items(batch_id, staged, start=start)
 
     def batch_exists(self, batch_id: str) -> bool:
         return self._connection.execute(
@@ -235,6 +225,11 @@ class Store:
             'SELECT COUNT(*) FROM batch_items WHERE batch_id = ?', (batch_id,)
         ).fetchone()
         return count
+
+    def batch_contains(self, batch_id: str, paper_id: str) -> bool:
+        return self._connection.execute(
+            'SELECT 1 FROM batch_items WHERE batch_id = ? AND paper_id = ?', (batch_id, paper_id)
+        ).fetchone() is not None
 
     def batch_items(self, batch_id: str) -> Iterator[dict]:
         """Yield the frozen records in order, with their saved results if present."""
@@ -256,13 +251,13 @@ class Store:
                 return
             for after, paper_id, input_hash, record, result in rows:
                 yield {'paper_id': paper_id, 'input_hash': input_hash, 'record': json.loads(record),
-                       'result': None if result is None else json.loads(result)}
+                       'result': None if result is None else _read_outcome(result)}
 
     def save_result(self, batch_id: str, row: dict) -> None:
         """Update an existing item, preserving the complete outcome row."""
         db = self._connection
         status = row['status']
-        if status not in ('done', 'manual', 'failed'):
+        if status not in _STATUSES:
             raise ValueError(f'invalid screening result status: {status!r}')
         result = _json(row)
         with _transaction(db):
@@ -280,13 +275,13 @@ class Store:
         """Return the newest saved terminal result for the exact input, if any."""
         row = self._connection.execute(
             "SELECT batch_id, result_json FROM batch_items WHERE paper_id = ? AND input_hash = ? "
-            "AND status IN ('done', 'manual') ORDER BY result_sequence DESC LIMIT 1",
+            "AND status = 'done' ORDER BY result_sequence DESC LIMIT 1",
             (paper_id, input_hash),
         ).fetchone()
         if row is None:
             return None
         batch_id, result = row
-        outcome = json.loads(result)
+        outcome = _read_outcome(result)
         if outcome.get('source_batch') is None:
             outcome['source_batch'] = batch_id
         return outcome
@@ -297,5 +292,22 @@ class Store:
             "SELECT 1 FROM batch_items WHERE paper_id = ? AND status = 'done' LIMIT 1", (paper_id,)
         ).fetchone() is not None
 
-    def batch_ids(self) -> list[str]:
-        return [row[0] for row in self._connection.execute('SELECT batch_id FROM batches ORDER BY sequence')]
+
+@contextmanager
+def _stage_items(items: Iterable[dict]) -> Iterator[Iterable[bytes]]:
+    # Planning may query this store. Finish before the write transaction,
+    # spooling large queues instead of retaining every serialized abstract.
+    with SpooledTemporaryFile(max_size=2 * 1024 * 1024, mode='w+b') as staged:
+        seen = set()
+        for item in items:
+            paper_id, input_hash, record = item['paper_id'], item['input_hash'], item['record']
+            if not isinstance(paper_id, str) or not isinstance(input_hash, str):
+                raise ValueError('paper_id and input_hash must be strings')
+            if not isinstance(record, dict):
+                raise ValueError('batch item record must be a dict')
+            if paper_id in seen:
+                raise ValueError(f'duplicate paper_id in batch: {paper_id!r}')
+            seen.add(paper_id)
+            staged.write((_json((paper_id, input_hash, _json(record))) + '\n').encode('utf-8'))
+        staged.seek(0)
+        yield staged

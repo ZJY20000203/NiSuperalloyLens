@@ -1,4 +1,4 @@
-"""Single-paper full-text retrieval, validation, and artifact writes."""
+"""Single-paper PDF retrieval, validation, and artifact writes."""
 
 from __future__ import annotations
 
@@ -13,19 +13,19 @@ from threading import Lock
 import time
 from typing import NamedTuple
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
-from xml.etree import ElementTree as ET
 
 import requests
 
 from src.common import records, run_store
 from src.common.artifact_names import safe_name
-from src.common.redact import redact
 from src.common.urls import host_matches, split_http_url
 
-from .failures import ACQ_FORBIDDEN, ACQ_GOT, ACQ_MANUAL, ACQ_NOT_FOUND
+ACQ_GOT = "acquired"
+ACQ_FORBIDDEN = "access_denied"
+ACQ_NOT_FOUND = "not_found"
+ACQ_MANUAL = "manual_review"
 
 USER_AGENT = "LiteraturePipeline/2.0"
-PROXY_AUTH = "proxy authentication required"
 TIMEOUT = "request timed out"
 
 ELSEVIER_HOST = "api.elsevier.com"
@@ -37,10 +37,15 @@ _WILEY_TDM_INTERVAL = 5.0  # WileyLabs TDM client default, shared by all workers
 _WILEY_TDM_LOCK = Lock()
 _wiley_tdm_next_at = 0.0
 
-_PROXY_ENV_NAMES = ("LIT_DOWNLOAD_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
 _FAILURE_PRECEDENCE = (ACQ_FORBIDDEN, ACQ_MANUAL, ACQ_NOT_FOUND)
 _REDIRECTS = {301, 302, 303, 307, 308}
 _MAX_HOPS = 6
+_URL_CREDENTIAL = re.compile(
+    r"(?<![\w-])(?:(?:x-els-)?api[-_]?key|key|(?:access[-_]?|refresh[-_]?|inst)?token|"
+    r"wiley-tdm-client-token|x-els-insttoken|"
+    r"authorization|password|session[-_]?id|cookie|signature|sig|"
+    r"x-amz-[\w-]+|x-goog-[\w-]+)\s*[:=]", re.I,
+)
 
 Candidate = tuple[str, dict[str, str], dict[str, str]]  # url, headers, params
 
@@ -56,42 +61,16 @@ class Reply(NamedTuple):
     url: str
 
 
-def resolve_download_proxy(proxy_mode: str = "direct", proxy_url: str | None = None, *,
-                           environ: Mapping[str, str] | None = None) -> str | None:
-    """Resolve one explicit HTTP(S) proxy endpoint without exposing it in errors.
-
-    Direct mode is independent of proxy variables. Proxy mode uses the same
-    chosen endpoint for HTTP and HTTPS and does not honor implicit bypasses.
-    """
-    if proxy_mode == "direct":
-        if proxy_url is not None:
-            raise ValueError("--proxy-url requires --proxy-mode proxy")
-        return None
-    if proxy_mode != "proxy":
-        raise ValueError("proxy mode must be direct or proxy")
-    if proxy_url is None:
-        env = os.environ if environ is None else environ
-        proxy_url = next((env[name] for name in _PROXY_ENV_NAMES if env.get(name)), None)
-        if proxy_url is None:
-            raise ValueError("proxy mode needs --proxy-url, LIT_DOWNLOAD_PROXY, HTTPS_PROXY, or HTTP_PROXY")
-    try:
-        if not isinstance(proxy_url, str) or any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in "\\?#" for c in proxy_url):
-            raise ValueError
-        parsed = urlsplit(proxy_url)
-        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
-                or parsed.path not in {"", "/"} or parsed.netloc.count("@") > 1
-                or (parsed.port is not None and parsed.port < 1)):
-            raise ValueError
-    except ValueError:
-        raise ValueError("invalid download proxy: use an http:// or https:// endpoint with a valid host and optional port") from None
-    return proxy_url
-
-
 # ---------------------------------------------------------------- candidate routes
 
 
 def _usable_url(url: str) -> bool:
     return split_http_url(url) is not None
+
+
+def _contains_secret(url: str, *secrets: str | None) -> bool:
+    decoded = unquote(url)
+    return any(secret and (secret in url or secret in decoded) for secret in secrets)
 
 
 def _resolve_url(base: str, location: str) -> str:
@@ -139,6 +118,8 @@ def _candidates(rec: dict, elsevier_key: str = "", *, wiley_token: str = "") -> 
             return
         p = urlsplit(url)
         url = urlunsplit((p.scheme, p.netloc, p.path, p.query, ""))
+        if _contains_secret(url, elsevier_key, wiley_token):
+            return
         params = dict(params or {})
         if any(c[0] == url and c[2] == params for c in cands):
             return
@@ -163,7 +144,6 @@ def _candidates(rec: dict, elsevier_key: str = "", *, wiley_token: str = "") -> 
     if doi.startswith("10.1016/"):
         url = ELSEVIER_DOI_API.format(doi=quote(doi, safe="/()"))
         add(url, {"Accept": "application/pdf"}, {"httpAccept": "application/pdf"})
-        add(url, {"Accept": "text/xml"}, {"httpAccept": "text/xml", "view": "FULL"})
     if wiley_token and doi and _is_wiley_article(doi, links):
         add(f"https://{WILEY_TDM_HOST}{WILEY_TDM_PATH}{quote(doi, safe='')}", wiley_tdm=True)
     for link in links:
@@ -172,14 +152,6 @@ def _candidates(rec: dict, elsevier_key: str = "", *, wiley_token: str = "") -> 
     if doi:
         add(f"https://doi.org/{quote(doi, safe='/()')}")
     return cands
-
-
-def candidate_hash(rec: dict, elsevier_key: str, *, wiley_token: str = "") -> str:
-    """Fingerprint the routes without the credentials themselves; a new route allows a new attempt."""
-    return records.fingerprint({"version": 1, "paper_id": rec["paper_id"], "candidates": [
-        [url, headers.get("Accept", "application/pdf"), params]
-        for url, headers, params in _candidates(rec, elsevier_key, wiley_token=wiley_token)
-    ]})
 
 
 # ---------------------------------------------------------------- HTTP
@@ -205,7 +177,7 @@ def _header(headers, name: str) -> str:
 
 
 def _retryable_http(status: int | None) -> bool:
-    return status is None or status in {206, 407, 408, 425, 429} or 500 <= status <= 599
+    return status is None or status in {206, 408, 425, 429} or 500 <= status <= 599
 
 
 def _is_preview(headers) -> bool:
@@ -214,10 +186,6 @@ def _is_preview(headers) -> bool:
 
 
 def _transport_failure(exc: requests.RequestException, target: str) -> Reply:
-    if isinstance(exc, requests.exceptions.ProxyError):
-        # HTTPS CONNECT failures may report the proxy's status only as an exception.
-        auth = re.search(r"(?:Tunnel connection failed: 407\b|407 Proxy Authentication Required)", str(exc), re.I)
-        return Reply(None, "", 407 if auth else None, PROXY_AUTH if auth else "proxy connection failed", {}, target)
     if isinstance(exc, requests.exceptions.Timeout) or re.search(r"\bread timed out\b", str(exc), re.I):
         # Reading a response can wrap a socket read timeout in ConnectionError.
         return Reply(None, "", None, TIMEOUT, {}, target)
@@ -225,16 +193,16 @@ def _transport_failure(exc: requests.RequestException, target: str) -> Reply:
 
 
 def _status_error(status: int) -> str:
-    return PROXY_AUTH if status == 407 else TIMEOUT if status == 408 else f"HTTP {status}"
+    return TIMEOUT if status == 408 else f"HTTP {status}"
 
 
-def _try_get(session, url, retries, backoff, headers=None, params=None) -> Reply:
+def _try_get(session, url, retries, backoff, headers=None, params=None, *, secrets=()) -> Reply:
     """Use bounded redirects; never forward API headers across origins."""
     original_headers = {"Accept": "application/pdf", **(headers or {})}
     wiley_token = original_headers.get(WILEY_TDM_HEADER)
     if wiley_token and not _is_wiley_tdm_url(url):
         raise ValueError("Wiley TDM credentials require the official HTTPS article endpoint")
-    secrets = (original_headers.get("X-ELS-APIKey"), wiley_token)
+    secrets = (*secrets, original_headers.get("X-ELS-APIKey"), wiley_token)
     for attempt in range(retries + 1):
         target, req_params, req_headers = url, params or None, original_headers
         for hop in range(_MAX_HOPS):
@@ -262,7 +230,7 @@ def _try_get(session, url, retries, backoff, headers=None, params=None) -> Reply
             next_url = _resolve_url(target, _header(r.headers, "Location"))
             if hop == _MAX_HOPS - 1 or not next_url:
                 return Reply(None, "", status, "unsafe or excessive redirects", {}, target)
-            if any(secret and secret in unquote(next_url) for secret in secrets):
+            if _contains_secret(next_url, *secrets):
                 return Reply(None, "", status, "redirect exposes API credentials", {}, target)
             if _origin(target) != _origin(next_url) or WILEY_TDM_HEADER in req_headers:
                 # Only forward the content preference, never credentials. Once
@@ -295,25 +263,6 @@ def _is_pdf(body: bytes) -> bool:
     ))
 
 
-def _is_full_xml(headers, body: bytes) -> bool:
-    # Reject DTDs (including in UTF-16/32) so external or expanding entities
-    # cannot reach the parser. A well-formed response needs actual article text.
-    if _is_preview(headers) or re.search(rb"<!\s*(?:DOCTYPE|ENTITY)\b", body.replace(b"\x00", b""), re.I):
-        return False
-    try:
-        root = ET.fromstring(body)
-    except (ET.ParseError, LookupError, ValueError):
-        return False
-
-    def local(el):
-        return el.tag.rsplit("}", 1)[-1]
-
-    if local(root) not in {"full-text-retrieval-response", "article"}:
-        return False
-    return any(local(el) in {"body", "sections"} and any(text.strip() for text in el.itertext())
-               for el in root.iter())
-
-
 def _is_paywalled_article_page(body: bytes) -> bool:
     return bool(re.search(rb'"hasAccess"\s*:\s*"N"', body))
 
@@ -328,10 +277,9 @@ def checked_path(path: pathlib.Path) -> pathlib.Path:
     return path
 
 
-def artifact_paths(pdf_dir: pathlib.Path, paper_id: str) -> dict[str, pathlib.Path]:
-    """The PDF lives in <root>/pdf and the XML alternative in its sibling <root>/xml."""
-    pdf = pathlib.Path(os.path.abspath(pdf_dir)) / safe_name(paper_id)
-    return {"pdf": pdf, "xml": pdf.parent.parent / "xml" / pdf.with_suffix(".xml").name}
+def artifact_path(pdf_dir: pathlib.Path, paper_id: str) -> pathlib.Path:
+    """Return the absolute path of the paper's PDF artifact."""
+    return pathlib.Path(os.path.abspath(pdf_dir)) / safe_name(paper_id)
 
 
 def write_artifact(path: pathlib.Path, content: bytes) -> None:
@@ -350,26 +298,39 @@ def write_artifact(path: pathlib.Path, content: bytes) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def artifact_hash(path: pathlib.Path, fmt: str) -> str | None:
-    """SHA-256 of a valid on-disk artifact, else None."""
+def artifact_hash(path: pathlib.Path) -> str | None:
+    """SHA-256 of a valid on-disk PDF, else None."""
     path = checked_path(path)
     if not path.is_file():
         return None
     body = path.read_bytes()
-    if not (_is_pdf(body) if fmt == "pdf" else _is_full_xml({}, body)):
+    if not _is_pdf(body):
         return None
     return hashlib.sha256(body).hexdigest()
 
 
-def _public_url(url: str, *secrets: str) -> str:
-    # Never persist signed URLs, URL query keys or exception details.
-    if not _usable_url(url):
+def copy_valid_pdf(source: pathlib.Path, destination: pathlib.Path) -> str | None:
+    """Reuse a verified PDF from the old shared directory without changing the source."""
+    source = checked_path(source)
+    if not source.is_file():
+        return None
+    body = source.read_bytes()
+    if not _is_pdf(body):
+        return None
+    write_artifact(destination, body)
+    return hashlib.sha256(body).hexdigest()
+
+
+def public_url(url: str, *secrets: str) -> str:
+    """Strip query and fragment; omit URLs carrying credentials in the remaining parts."""
+    p = split_http_url(url)
+    if p is None:
         return ""
-    p = urlsplit(url)
     clean = urlunsplit((p.scheme, p.netloc, p.path, "", ""))
-    if any(secret and secret in unquote(clean) for secret in secrets):
+    decoded = unquote(clean)
+    if _URL_CREDENTIAL.search(decoded) or _contains_secret(clean, *secrets):
         return ""
-    return redact(clean)
+    return clean
 
 
 # ---------------------------------------------------------------- one paper
@@ -379,20 +340,17 @@ def download_one(session, rec: dict, out_dir: pathlib.Path, retries: int, backof
                  elsevier_key: str = "", *, wiley_token: str = "") -> dict:
     """Perform one network acquisition; reuse/recovery are handled by the coordinator."""
     pid = rec["paper_id"]
-    paths = artifact_paths(out_dir, pid)
+    path = artifact_path(out_dir, pid)
+    secrets = (elsevier_key, wiley_token)
     outcomes = []  # (acq_status, reason, url, retryable)
 
-    def succeeded(body: bytes, fmt: str, url: str) -> dict:
-        path = paths[fmt]
+    def succeeded(body: bytes, url: str) -> dict:
         write_artifact(path, body)
         return dict(paper_id=pid, status="done", acq_status=ACQ_GOT, reason="", path=str(path),
-                    url=_public_url(url, elsevier_key, wiley_token), format=fmt, file_hash=hashlib.sha256(body).hexdigest())
+                    url=public_url(url, elsevier_key, wiley_token), format="pdf", file_hash=hashlib.sha256(body).hexdigest())
 
     def inspect(reply: Reply) -> dict | None:
         body, ctype, status = reply.body, reply.content_type, reply.status
-        if status == 407:
-            return dict(paper_id=pid, status="retry", acq_status=ACQ_MANUAL, reason=PROXY_AUTH,
-                        path="", url="", format="", batch_error=PROXY_AUTH)
         if _is_preview(reply.headers):
             outcomes.append((ACQ_FORBIDDEN, "preview only (full text not authorized)", reply.url, False))
         elif reply.error:
@@ -400,18 +358,16 @@ def download_one(session, rec: dict, out_dir: pathlib.Path, retries: int, backof
                      ACQ_NOT_FOUND if status in {404, 410} else ACQ_MANUAL)
             outcomes.append((label, reply.error, reply.url, _retryable_http(status)))
         elif body and _is_pdf(body):
-            return succeeded(body, "pdf", reply.url)
-        elif body and "xml" in ctype and _is_full_xml(reply.headers, body):
-            return succeeded(body, "xml", reply.url)
+            return succeeded(body, reply.url)
         elif body and "html" in ctype and _is_paywalled_article_page(body):
             outcomes.append((ACQ_FORBIDDEN, "article page hasAccess=N (no entitlement)", reply.url, False))
         else:
             truncated = "pdf" in ctype or bool(body and body.startswith(b"%PDF-"))
-            outcomes.append((ACQ_MANUAL, "not a valid full-text response", reply.url, truncated))
+            outcomes.append((ACQ_MANUAL, "not a valid PDF response", reply.url, truncated))
         return None
 
     for url, headers, params in _candidates(rec, elsevier_key, wiley_token=wiley_token):
-        reply = _try_get(session, url, retries, backoff, headers, params)
+        reply = _try_get(session, url, retries, backoff, headers, params, secrets=secrets)
         if WILEY_TDM_HEADER in headers:
             # Keep only the canonical API URL in the ledger, not a signed delivery URL.
             if found := inspect(reply._replace(url=url)):
@@ -424,8 +380,9 @@ def download_one(session, rec: dict, out_dir: pathlib.Path, retries: int, backof
                 and not _is_paywalled_article_page(body)):
             citation = _extract_pdf_from_html(body.decode(errors="replace"))
             target = _resolve_url(reply.url, citation.strip()) if citation else ""
-            if target and target != reply.url and (found := inspect(_try_get(session, target, retries, backoff))):
-                return found
+            if target and target != reply.url and not _contains_secret(target, *secrets):
+                if found := inspect(_try_get(session, target, retries, backoff, secrets=secrets)):
+                    return found
 
     # A temporary failure on any route keeps the paper retryable, even if
     # another route is terminal; separately report the most specific reason.
@@ -433,4 +390,4 @@ def download_one(session, rec: dict, out_dir: pathlib.Path, retries: int, backof
     label, reason, url, _ = next((item for item in outcomes if item[1] == TIMEOUT), None) or min(
         outcomes, key=lambda x: order[x[0]], default=(ACQ_NOT_FOUND, "no usable PDF or landing URL", "", False))
     return dict(paper_id=pid, status="retry" if any(x[3] for x in outcomes) else "terminal",
-                acq_status=label, reason=reason, path="", url=_public_url(url, elsevier_key, wiley_token), format="")
+                acq_status=label, reason=reason, path="", url=public_url(url, elsevier_key, wiley_token), format="")

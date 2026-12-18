@@ -5,6 +5,7 @@ from typing import Any, NamedTuple
 
 import requests
 
+from src.common import records as literature_records
 from src.common.config import SPRINGER_META_API_KEY, SPRINGER_OA_API_KEY
 
 OA_URL = "https://api.springernature.com/openaccess/json"
@@ -52,6 +53,13 @@ def _nonnegative_int(value: Any) -> int | None:
     return int(digits) if digits.isascii() and digits.isdecimal() else None
 
 
+def _doc_type(record: dict) -> str | None:
+    # Meta/OA can return structured genre and broad contentType, but neither is required.
+    genre = record.get("genre")
+    genres = genre if isinstance(genre, list) else [genre]
+    return literature_records.merge_doc_types(record.get("contentType"), *genres)
+
+
 def _call(url: str, api_key: str, query: str, start: int, page_size: int) -> SpringerPage:
     params = {
         "q": query,
@@ -86,6 +94,7 @@ def _call(url: str, api_key: str, query: str, start: int, page_size: int) -> Spr
                 "doi": rec.get("doi"),
                 "identifier": rec.get("identifier"),
                 "abstract": _normalise_abstract(rec.get("abstract")),
+                "doc_type": _doc_type(rec),
                 "authors": [
                     a.get("creator") for a in rec.get("creators", []) if a.get("creator")
                 ],

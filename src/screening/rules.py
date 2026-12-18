@@ -13,11 +13,11 @@ def failure_reason(exc: Exception) -> str:
     return f"classifier error: {type(exc).__name__}"
 
 
-def can_reuse(row: dict, input_hash: str, status: str) -> bool:
+def can_reuse(row: dict, input_hash: str) -> bool:
+    """A saved judgment counts only for the exact same model input."""
     return (
-        row.get("input_hash") == input_hash and row.get("status") == status
+        row.get("input_hash") == input_hash and row.get("status") == "done" and row.get("label") in LABELS
         and isinstance(row.get("reason"), str) and bool(row["reason"].strip())
-        and (row.get("label") in LABELS if status == "done" else row.get("label") is None)
     )
 
 
@@ -36,10 +36,6 @@ def evidence_for(record: dict) -> dict:
 
 def input_fingerprint(identity: str, evidence: dict, cache_input=None) -> str:
     return records.fingerprint({"classifier": identity, "input": cache_input(evidence) if cache_input else evidence})
-
-
-def manual_fingerprint() -> str:
-    return records.fingerprint({"manual": "missing_abstract", "version": 1})
 
 
 def verdict_fields(verdict: Verdict) -> dict:

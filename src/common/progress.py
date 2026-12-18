@@ -12,9 +12,15 @@ from time import monotonic
 _WAIT_INTERVAL = 10.0
 _TERMINAL_SUMMARY_EVENTS = {
     'collect': {'stage_start', 'stage_end', 'coverage_summary', 'corpus_excluded', 'corpus_failed'},
-    'screen': {'stage_start', 'stage_end'},
+    'screen': {'stage_start', 'reuse_summary', 'stage_end'},
     'download': {'start', 'end'},
 }
+
+
+def grid(title: str, cells: list[str], per_line: int = 5) -> str:
+    """A heading followed by indented rows of comma-separated cells."""
+    rows = (", ".join(cells[i:i + per_line]) for i in range(0, len(cells), per_line))
+    return "\n".join([title, *(f"  {row}" for row in rows)])
 
 
 def _stderr(line: str) -> None:

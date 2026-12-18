@@ -1,4 +1,4 @@
-"""Turn verified downloads into Markdown using only the MinerU v4 cloud service."""
+"""Parse verified PDFs from a legacy pipeline run using the MinerU v4 cloud service."""
 from __future__ import annotations
 
 import argparse
@@ -27,21 +27,23 @@ PARSE_VERSION = 1
 
 
 def download_snapshot(run_dir: Path) -> tuple[dict[str, dict], str]:
-    """Read a verified, current download-stage snapshot while holding the run lock."""
+    """Read a verified legacy download snapshot while holding the run lock."""
     run_store.require_collected(run_dir)
     state = run_store.read_state(run_dir)
     fetch = state.get('fetch', {})
     screen = state.get('screen', {})
     if fetch.get('status') not in {'done', 'partial'} or screen.get('status') != 'done':
-        raise ValueError('run the download stage before parsing PDFs')
+        raise ValueError('PDF parsing requires a legacy run with completed screening and a download snapshot; '
+                         'year-based download batches are not supported')
     for name in ('metadata', 'screening'):
         snapshot = run_store.read_jsonl(run_store.artifact_path(run_dir, f'{name}.jsonl'))
         if (records.fingerprint(snapshot) != fetch.get(f'{name}_hash')
                 or fetch[f'{name}_hash'] != screen.get(f'{name}_hash')):
-            raise ValueError('download state is stale; resume screening and downloading first')
+            raise ValueError('legacy download state is stale; '
+                             'use a run with matching metadata and screening snapshots')
     path = run_store.artifact_path(run_dir, DOWNLOAD)
     if not path.is_file():
-        raise ValueError('download status is missing; resume downloading first')
+        raise ValueError(f'legacy download status ({DOWNLOAD}) is missing')
     downloads = run_store.read_index(path, 'paper_id')
     return downloads, records.fingerprint(downloads)
 
@@ -350,7 +352,7 @@ def run_parse(run_dir: Path, *, api_key: str | None = None, model_version: str |
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('run_dir', type=Path)
+    ap.add_argument('run_dir', type=Path, help='Legacy run directory, not a year-based download batch')
     ap.add_argument('--resume', action='store_true')
     ap.add_argument('--retry-failed', action='store_true')
     ap.add_argument('--poll-timeout', type=float, default=DEFAULT_POLL_TIMEOUT)

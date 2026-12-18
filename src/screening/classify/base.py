@@ -1,33 +1,29 @@
 """Pluggable metadata classifier for standalone corpus screening.
 
-A classifier maps one paper's metadata (title, abstract, keywords, etc.) to a
-label and a human-readable reason:
+A classifier maps one paper's metadata to a label and a human-readable reason:
 
-    relevant   - clearly on topic (nickel-based superalloy composition /
-                 processing / heat treatment / microstructure / properties)
-    irrelevant - clearly off topic; excluded from the selected export
-    gray       - unclear; included in the selected export for review
+    relevant   - clearly on topic; relevant.jsonl
+    exclude    - clearly off topic; exclude.jsonl
+    gray       - unclear; gray.jsonl for review
 
 Technical failures are recorded separately from judgments. Raise
 `ClassificationError` with a safe diagnostic rather than returning a fallback
-verdict when classification fails.
-
-To integrate a custom classifier, subclass `Classifier` and pass an instance to
-`src.screening.runner.run_corpus_screen`.
+verdict. To integrate a custom classifier, subclass `Classifier` and pass an
+instance to `src.screening.runner.run_corpus_screen`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-LABELS = ("relevant", "irrelevant", "gray")
+LABELS = ("relevant", "exclude", "gray")
 
 
 @dataclass(frozen=True)
 class Verdict:
-    label: str   # one of LABELS
-    reason: str  # why; stored in screening.jsonl for traceability
-    method: str  # e.g. "placeholder", "rule:keyword-v1", "llm:<model>@<prompt-version>"
+    label: str  # one of LABELS
+    reason: str  # rationale saved in screening.jsonl
+    method: str  # classifier provenance, e.g. "llm:<model>@<prompt-version>"
     # Optional structured attributes (material, topic, ...) kept for later
     # re-filtering without new model calls. Must be JSON-serialisable.
     facets: dict | None = None
@@ -58,5 +54,5 @@ class Classifier:
         """Conservative default for custom classifiers that may use any field."""
         return record
 
-    def classify(self, record: dict) -> Verdict:  # pragma: no cover - abstract
+    def classify(self, record: dict) -> Verdict:
         raise NotImplementedError

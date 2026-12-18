@@ -26,6 +26,8 @@ env/
 .coverage
 coverage.xml
 htmlcov/
+.archify/
+tests/
 
 # Editors and OS
 .vscode/

@@ -18,7 +18,7 @@ from src.collection.query import SearchSpec, translate
 from src.collection.settings import REQUIRED_SETTINGS, SETTING_NAMES, batch_spec, saved_batch_config
 from src.common import records, run_store
 from src.common.paths import COLLECT_ROOT
-from src.common.progress import Progress
+from src.common.progress import Progress, grid
 from src.common.redact import redact
 
 __all__ = ["COLLECT_ROOT", "SETTING_NAMES", "collect_batch"]
@@ -46,17 +46,19 @@ class _PageResult(NamedTuple):
     rows: list[dict]
     started_at: float
     request_elapsed: float
-    lookups: dict[str, float]  # "abstracts"/"metadata" -> seconds, only when attempted
+    lookups: dict[str, float]
 
 
 def _complete_scopus_record(raw: dict, record: dict, year_in_window: bool, attempted_eids: set[str],
                             lookups: dict[str, float]) -> dict:
-    """Spend at most one detail request per EID, and only on a record that would otherwise be dropped."""
+    """Try to recover missing text or a usable year, with at most one detail request per EID."""
     eid = records.scopus_eid(raw.get("eid"))
-    if eid and eid not in attempted_eids and (corpus.exclusion_reasons(record) or not year_in_window):
+    recoverable = record["doc_type"] not in records.EXCLUDED_DOC_TYPES
+    needs_text = recoverable and (not record["title"] or not record["abstract"])
+    if eid and eid not in attempted_eids and (needs_text or not year_in_window):
         attempted_eids.add(eid)
         kind, lookup = "metadata", elsevier_scopus.enrich_by_eid
-    elif not eid and year_in_window and not record["abstract"] and records.doi_for(record):
+    elif not eid and year_in_window and recoverable and not record["abstract"] and records.doi_for(record):
         kind, lookup = "abstracts", elsevier_scopus.fill_abstract
     else:
         return record
@@ -262,15 +264,14 @@ def _year_summary(progress: Progress, counts: dict[str, int], spec: SearchSpec) 
     if spec.year_from is None or spec.year_to is None or spec.year_to - spec.year_from >= 30:
         return
     rows = [f"{year}: {counts.get(str(year), 0)}" for year in range(spec.year_from, spec.year_to + 1)]
-    lines = ["Deduplicated records per year in this batch:"]
-    lines.extend("  " + ", ".join(rows[i:i + 5]) for i in range(0, len(rows), 5))
-    progress.emit("coverage_summary", "\n".join(lines))
+    progress.emit("coverage_summary", grid("Deduplicated records per year in this batch:", rows))
 
 
 def _checkpoint_page(path: pathlib.Path, state: dict, by_id: dict, pending: dict) -> None:
     """Apply a saved provider page once, even if the metadata snapshot already contains it."""
     if pending["records"]:
-        corpus.merge_into(by_id, pending["records"])
+        # Pending pages can predate additive record fields such as doc_type.
+        corpus.merge_into(by_id, map(records.read_record, pending["records"]))
         corpus.write_metadata(path / "metadata.jsonl", by_id)
     source = pending["source"]
     state[source["key"]] = source
@@ -409,7 +410,7 @@ def collect_batch(root: pathlib.Path, requested: pathlib.Path | None, resume: bo
             run_store.save_state(path, state["collect"])
 
         def commit_page(source: dict, page_rows: list[dict]) -> int:
-            pending = dict(key=_PENDING_PAGE, source=source, records=list(map(corpus.without_doc_type, page_rows)))
+            pending = dict(key=_PENDING_PAGE, source=source, records=page_rows)
             run_store.save_state(path, pending)
             _checkpoint_page(path, state, by_id, pending)
             return len(by_id)
@@ -432,7 +433,8 @@ def collect_batch(root: pathlib.Path, requested: pathlib.Path | None, resume: bo
                     if any(row.get("non_resumable") for row in source_rows)
                     else f"resume with --collect-dir {path.name} --resume")
             _year_summary(progress, counts_by_year, spec)
-            progress.emit("stage_end", f"Search incomplete: {len(by_id)} records after deduplication; {hint}")
+            progress.emit("stage_end", f"Search partial: {statuses.count('done')}/{len(statuses)} sources completed; "
+                          f"{len(by_id)} records after deduplication; {hint}")
             return False
 
     corpus_started = monotonic()
@@ -445,9 +447,18 @@ def collect_batch(root: pathlib.Path, requested: pathlib.Path | None, resume: bo
     finished_at = monotonic()
     count = f"{raw_fetched - raw_before} new raw records" if resume else f"{raw_fetched} raw matches"
     _year_summary(progress, counts_by_year, spec)
-    progress.emit("corpus_excluded", f"Not in corpus: {batch_excluded[path]} in this batch, {excluded} globally "
-                  f"(after cross-batch deduplication); report: {path.name}/{corpus.NOT_IN_CORPUS}")
-    heading = "Search finished" if coverage == "exhausted" else "Search stopped"
-    progress.emit("stage_end", f"{heading}: {count}, {len(by_id)} deduplicated; corpus total: {corpus_size}; "
+    progress.emit("corpus_excluded", f"Substandard records: {batch_excluded[path]} in this batch; not in corpus total: {excluded};"
+                  f" batch report: {path.name}/{corpus.SUBSTANDARD}")
+    if coverage == "exhausted":
+        heading = "Search exhausted: "
+    else:
+        reasons = {_source_coverage(row) for row in source_rows}
+        details = []
+        if "max_results" in reasons:
+            details.append("per-source result limit reached")
+        if "unknown" in reasons:
+            details.append("coverage unconfirmed")
+        heading = f"Search limited: {'; '.join(details)}; "
+    progress.emit("stage_end", f"{heading}{count}, {len(by_id)} deduplicated; corpus total: {corpus_size}; "
                   f"elapsed: {finished_at - started_at:.1f}s (corpus update: {finished_at - corpus_started:.1f}s)")
     return True

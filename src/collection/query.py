@@ -1,19 +1,9 @@
 """Unified boolean query model for multi-source literature search.
 
-A query is written once in a small boolean language and translated per source:
-
-    ("nickel-based superalloy" OR "Ni-based superalloy" OR 镍基高温合金)
-        AND (creep OR "heat treatment")
-        NOT review
-
 Supported syntax
-- Terms: bare words, "quoted phrases" (ASCII or Chinese), Chinese runs.
+- Terms: bare words, "quoted phrases".
 - Operators: AND, OR, NOT (case-insensitive), parentheses.
 - Implicit AND between adjacent terms is NOT supported; be explicit.
-
-Translation is best-effort per source. Each translation returns the native query
-string and a list of warnings describing anything that could not be expressed
-faithfully, so the run report can record what each database actually searched.
 """
 
 from __future__ import annotations
@@ -58,7 +48,7 @@ def _tokenize(text: str) -> list[tuple[str, str]]:
     text = text.strip()
     while pos < len(text):
         m = _TOKEN_RE.match(text, pos)
-        if not m or m.end() == pos:
+        if not m:
             raise QuerySyntaxError(f"cannot parse query near: {text[pos:pos + 20]!r}")
         pos = m.end()
         if m.group(1):
@@ -200,11 +190,7 @@ def translate_springer(node: Node, warnings: list[str]) -> str:
 
 
 def translate_arxiv(node: Node, warnings: list[str]) -> str:
-    """arXiv: `all:` field prefix per term.
-
-    Non-ASCII terms are sent unprefixed and quoted: arXiv's field index does not
-    tokenise CJK text under `all:`, so `all:镍基` returns nothing reliably.
-    """
+    """arXiv: use `all:` for ASCII terms; quote non-ASCII terms without a prefix."""
 
     def leaf(t: Term) -> str:
         if t.text.isascii():

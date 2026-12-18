@@ -6,8 +6,8 @@
 
 ```text
 src.collect   检索      → output/collects/corpus.jsonl
-src.screen    摘要筛选  → output/screenings/<配置>/selected.jsonl
-src.download  全文下载  → output/downloads/{pdf,xml}/
+src.screen    摘要筛选  → output/screenings/<配置>/{relevant,gray,exclude}.jsonl
+src.download  全文下载  → output/downloads/<年份>/pdf/
 src.parse_papers → src.extract_papers   MinerU 解析与结构化抽取（目前读取历史运行目录）
 ```
 
@@ -19,10 +19,10 @@ src/
 ├── parse_papers.py / extract_papers.py    # MinerU 解析与结构化抽取（历史运行目录）
 ├── common/        # 论文记录模型、原子写入与文件锁、进度、配置、路径、URL 校验、脱敏
 ├── collection/    # 检索：布尔查询翻译、分页适配器、来源接口、批次调度、跨批次语料
-├── screening/     # 筛选：CLI、调度、并发工作线程、SQLite 账本、classify/（提示词、规则预筛、LLM）
-└── downloading/   # 下载：CLI、批次调度、单篇获取与校验、账本与迁移、失败报告
+├── screening/     # 筛选：CLI、调度、并发工作线程、SQLite 账本、classify/（提示词、LLM）
+└── downloading/   # 下载：CLI、按年调度、PDF 获取与校验、SQLite 账本、人工复核清单
 packages/alloy_data_extraction/   # MinerU 客户端与 V2 抽取（本地可编辑安装的子包）
-tests/                            # 离线单元与集成测试
+tests/                            # 本地离线测试（如有，不随仓库分发）
 ```
 
 ## 安装与配置
@@ -37,100 +37,92 @@ tests/                            # 离线单元与集成测试
 | `SPRINGER_META_API_KEY` / `SPRINGER_OA_API_KEY` | Springer 检索；优先 Meta v2，只有 OA 密钥时检索范围限 OA。arXiv 无需密钥 |
 | `WILEY_TDM_CLIENT_TOKEN` | 可选，Wiley TDM 全文下载；文章仍需在授权范围内 |
 | `DF_API_KEY`、`DF_MODEL_ID`、`DF_BASE_URL` | OpenAI 兼容大模型，用于摘要筛选和正文抽取 |
-| `SCREEN_PROMPT_VERSION` | 筛选提示词：`ni-screen-lite` / `ni-screen-std`（默认）/ `ni-screen-full` |
-| `LIT_DOWNLOAD_PROXY` | 可选，`--proxy-mode proxy` 时的下载代理 |
+| `SCREEN_PROMPT_VERSION` | 筛选提示词：`ni-screen-lite`（配置模板）/ `ni-screen-std`（未设置时的程序默认值）/ `ni-screen-full` |
 | `MINERU_API_KEY`、`MINERU_MODEL_VERSION` | MinerU v4 PDF 解析；模型默认 `vlm`，也支持 `pipeline` |
 
-以下命令均在项目根目录执行。PowerShell 示例使用单引号包裹含双引号的检索式；CMD 写法见文末。
+以下命令均在项目根目录执行。PowerShell 示例使用单引号包裹含双引号的检索式。
 
 ## 1. 检索：`src.collect`
 
-只检索元数据，不调用模型、不下载全文。新批次必须提供 `--query`、`--sources` 和 `--max-results`；`--year-from`、`--year-to` 可选。只选一个来源时 `--search-workers` 默认 1，选多个来源时必须显式指定。
+只检索文献元数据，不调用模型、不下载全文。
 
 ```powershell
 # 自动分配 output/collects/YYYY-MM-DD_Cn 下的新批次目录
-python -m src.collect --query '"nickel-based superalloy" AND creep' --sources scopus springer arxiv --year-from 2015 --year-to 2025 --max-results 50 --search-workers 3
+python -m src.collect --query '"nickel-based superalloy" AND creep' --sources scopus springer arxiv --year-from 2015 --year-to 2025 --max-results 500 --search-workers 3
 
-# 续跑：只能配合 --resume 使用 --collect-dir（批次名或 output/collects 下的直接子目录）
+# 续跑：配合 --resume 使用 --collect-dir（批次名或 output/collects 下的直接子目录）
 python -m src.collect --resume --collect-dir 2026-12-06_C2
+
 # 原批次因上限停止时，提高 --max-results 从已保存的偏移或游标继续
 python -m src.collect --resume --collect-dir 2026-12-06_C2 --max-results 20000
 ```
 
-- **查询语法**：布尔 `AND`、`OR`、`NOT`、带引号短语和括号，不支持隐式 AND。各来源按自己的语法翻译，翻译警告写入来源状态。Scopus 整体包在 `TITLE-ABS-KEY(...)` 中；Springer 使用 API 默认范围且不能表达 `NOT`（会放宽该条件，不应视为精确排除）；arXiv 使用 `all:`。各平台索引范围并不等同。
-- **年份**：随 API 请求发送（Springer 转为 `datefrom:` / `dateto:`），收到结果后再本地复核；有年份范围时，无年份和区间外的记录不进入语料。
-- **上限**：`--max-results` 是每个来源的原始记录总上限，不是去重后论文数，也不是增量。续跑复用保存的查询、来源、年份和并发，唯一可改的是提高 `--max-results`；已取尽的来源不会重跑。
-- **Scopus 游标**：始终使用服务器游标分页（不受 5000 条偏移上限限制）。页面写盘后才推进断点；游标被拒或停止前进时批次停止，不会自动回退或声称已取全。记录缺标题、摘要或下载路径时，按 EID 最多补查一次详情。
-- **并发**：不同来源可同时检索，同一来源按页串行；每页保存后再推进该来源的断点。
-- **主语料**：每个批次正常结束后自动重建 `output/collects/corpus.jsonl`：先跨批次合并重复项（包括能唯一对应 DOI 的 Scopus EID），再要求非空 `paper_id`、标题、摘要、来源，以及有效 DOI、出版商落地页或 PDF 链接中的至少一项（Scopus 记录页不算）。未达标记录写入 `not_in_corpus.jsonl`（含 `exclusion_reasons`），只用于排查。若批次已完成但汇总中断，对原批次执行 `--resume` 即可补做，不会重新请求来源。
-- **终端输出**：进度写到 stderr，页面保存后显示来源页码、累计条数和耗时；结束时显示原始数、去重数、主语料总量，以及较短年份范围内的逐年条数。
+- **检索语法**：布尔 `AND`、`OR`、`NOT`、带引号短语和括号；各来源按各自的语法翻译。
+- **新批与续跑**：新批次指定 `--query`、`--sources` 和 `--max-results`；年份范围可选。`--max-results` 是每个来源的原始记录累计上限，不是去重后的论文数。续跑复用保存的检索词、来源、年份和并发等，唯一可改的是提高 `--max-results`；已取尽的来源不会重跑。
+- **并发**：不同来源可同时检索，同一来源按页串行；只选一个来源时 `--search-workers` 默认 1，选多个来源时必须显式指定。
+- **终端收尾**：`Search exhausted` 表示所有来源确认取尽；`Search limited` 表示正常收尾但达到上限或无法确认取尽，终端会注明原因；`Search partial` 表示至少一个来源未完成，并显示完成来源数；`Search interrupted` 表示程序被中断（如按下 Ctrl+C）。
+- **批次记录**：元数据保存在批次目录的 `metadata.jsonl`；文献类型 `doc_type` 无法从来源识别时保留为 `null`。检索参数和各来源的分页断点仍保存在同批次的 `state.jsonl`。
+- **语料准入**：缺标题或摘要，或结构化 `doc_type` 归一化为 `erratum`、`retracted`、`editorial`、`correction`、`corrigendum` 的记录不入库。不从标题推断排除类型；仅缺 DOI 或类型未识别不构成排除理由。每批正常结束后跨批次合并去重，在 `output/collects/` 重建主语料 `corpus.jsonl` 和未入库清单 `not_in_corpus.jsonl`；各批次中合并后仍不达标的条目列入该批的 `substandard.jsonl`。两种排除清单均包含 `exclusion_reasons`。
 
 ## 2. 筛选：`src.screen`
 
-从 `output/collects/corpus.jsonl` 读取去重语料，用大模型按标题、期刊、年份和摘要分为 `relevant` / `gray` / `irrelevant`。明确的非研究条目（撤稿、勘误、社论等）先由规则排除，不调用模型。
+用大模型和提示词按标题和摘要筛选去重语料 `corpus.jsonl`，按配置导出相关（`relevant`）、待复核（`gray`）和排除（`exclude`）三份名单。终端、结果和名单统一使用 `exclude`；旧账本中的 `irrelevant` 读取时自动视为 `exclude`。
+
+三个版本共用 **Q0–Q4 决策树**：明确撤稿或非研究条目 → 材料范围 → 合金是否是研究对象 → 作者是否有原创实验 → 是否对合金本体做了拉伸、蠕变或持久试验。目标试验明确时才可能判为 `include`；边界材料档位最多为 `gray`，但仍可因明确没有原创实验等原因被排除。`lite` 只输出理由和档位，`std` 增加材料识别指南和结构化字段，`full` 再加边界对照；牌号示例不用于推断试样成形方式。
 
 ```powershell
-# 新开一批：最多 100 篇需要调用模型的论文，最多 4 个并发请求
-python -m src.screen --max-papers 100 --screen-workers 4
-# 只筛指定论文（.txt 每行一个 ID/DOI，或含 paper_id/doi 列的 .csv）
-python -m src.screen --paper-ids gold.csv --screen-workers 4
-# 续跑：批次名或 stderr 输出的完整批次路径
-python -m src.screen --resume --screen-dir 2026-12-06_S1
-# 只刷新入选名单，不请求模型、无需 API 密钥
+# 自动分配 output/screenings/<配置>/YYYY-MM-DD_Sn 下的新批次目录
+python -m src.screen --year 2025 --max-papers 500 --screen-workers 5
+
+# 续跑：同模型和提示词版本配置下的批次名
+python -m src.screen --resume --screen-dir 2026-12-06_S1 --max-papers 5000
+
+# 只刷新三份名单，不请求模型、无需 API 密钥
 python -m src.screen --export-only
 ```
 
-- 不带参数只显示帮助。`--timeout`（单次请求超时，默认 120 秒）和 `--max-attempts`（每篇总尝试次数，默认 3）新建和续跑均可设置。
+- 不带参数只显示帮助。新批次须给出 `--screen-workers`，并指定 `--max-papers`、`--year` 之一或两者。`--timeout`（单次请求超时，默认 120 秒）和 `--max-attempts`（每篇总尝试次数，默认 3）新建和续跑均可设置。不带 `--max-papers` 时排入该年全部待筛论文。
 - **配置目录**：批次位于 `output/screenings/<配置>/YYYY-MM-DD_Sn/`。配置名由模型和提示词版本组成；模型、服务地址或实际提示词变化时自动使用新配置目录，续跑旧批次需恢复其原配置。只换 API 密钥、超时、尝试次数或并发不换目录。修改提示词时建议同时更新版本号以便辨认。
-- **续跑**：固定队列不变，不得传入 `--max-papers`；省略 `--screen-workers` 沿用该批上次的并发。每篇完成即提交 SQLite，已发出但未提交的请求中断后可能重做。
-- **复用**：输入一致时复用已有结果（包括排除结果）；只补链接不重筛。缺摘要的论文转人工复核，不占模型名额。
-- **产物**：配置目录下的 `screening.sqlite3` 是唯一的断点来源；批次目录的 `screening.jsonl` 和 `summary.json` 是逐篇结果与汇总；配置目录的 `selected.jsonl` 按最新语料重建，只保留输入匹配且标签为 `relevant`（先）或 `gray`（后）的论文，供下载读取。
-- **状态**：`done` 才有标签；`manual` 表示缺摘要，`failed` 表示技术失败（可续跑）。列出某批需人工复核的论文：
-
-```powershell
-Get-Content -LiteralPath "<批次路径>/screening.jsonl" -Encoding UTF8 |
-    ForEach-Object { $_ | ConvertFrom-Json } |
-    Where-Object { $_.status -eq 'manual' } |
-    Select-Object paper_id, title, reason
-```
-
-- **与人工金标准对比**（只读，不调用模型）：`python -m src.screening.compare --gold gold.csv`，格式见 [gold.py](src/screening/gold.py)。
+- **续跑**：沿用该批保存的年份（不得传入 `--year`）和原队列，可从当前语料继续补充到原有或提高后的 `--max-papers` 累计上限。省略 `--screen-workers` 沿用该批上次的并发。每篇完成即提交 SQLite，已发出但未提交的请求中断后可能重做。
+- **复用**：输入（标题与摘要渲染出的提示词）一致时复用已有结论，不再排入新批次；只补链接不重筛。
+- **产物**：配置目录下的 `screening.sqlite3` 是唯一的断点来源；批次目录的 `screening.jsonl` 和 `summary.json` 是逐篇结果与汇总。配置目录的 `relevant.jsonl`、`gray.jsonl`、`exclude.jsonl` 每次按最新语料重建，只含输入匹配的结论。下载时显式传入 `relevant.jsonl`；`gray.jsonl` 供复核，`exclude.jsonl` 使用 `exclude` 标签，供抽查漏筛。
+- **批次摘要**：`summary.json` 的 `batch.max_papers` 是整批上限（`null` 表示不限），`batch.queued_total` 是实际入队数。`batch.complete` 表示本批没有失败或待处理的论文；指定年份时，`year_coverage.complete` 表示截至摘要生成时、当前筛选配置下该年没有待筛论文。全语料和逐年对账只显示在终端。
+- **对账**：每次结束在终端打印 `语料总数 = relevant + gray + exclude + remaining`，以及各年份的 `剩余/总数`；`remaining` 包括从未筛过、技术失败（`failed`，可续跑）和输入已变化需重筛的论文。
+- **补充字段**：`std/full` 的 `facets.topics` 和 `facets.properties` 是模型概括的英文标签，分别表示本文研究的主题和作者实测的性能。两者都是列表，每项最多 4 个英文词，最多保留 5 项（代码会去重并丢弃过长的标签），没有合适标签时为 `[]`；不要求是原文短语，不参与判档，也不改变 `target_tests`。
+- **耗时**：终端逐篇显示本次实际筛选用时，并在汇总处显示本次运行从准备到导出完成的总用时，不累计历史续跑。单篇耗时保留在 SQLite，不写入 `screening.jsonl`；该导出按 `label`、`facets`（如有）、`reason` 排列。
 
 ## 3. 下载：`src.download`
 
-只读取筛选名单，不调用模型、不修改筛选结果。不带参数只显示帮助。
+只根据筛选名单下载 PDF，不调用模型、不修改筛选结果。不带参数只显示帮助。请在具有订阅授权的校园网环境中运行；下载始终直连，不继承环境变量或系统中的代理设置。
 
 ```powershell
-# 按当前 DF_MODEL_ID / DF_BASE_URL / 提示词匹配筛选配置，新建一批：最多尝试 100 篇
-python -m src.download --max-downloads 100
-# 中断后，按顺序续跑所有配置的未关闭批次
-python -m src.download --resume
-# 排查权限等原因后，在新批次中显式重试符合条件的终止项
-python -m src.download --max-downloads 100 --retry-terminal
-# 调整并发、间隔和网络模式
-python -m src.download --max-downloads 100 --download-workers 3 --delay 2 --proxy-mode proxy
+# 新开 2025 年批次：只有一份相关名单时自动使用，最多尝试 100 篇
+python -m src.download --year 2025 --max-downloads 100
+# 有多份名单时显式选择
+python -m src.download --year 2025 --input path/to/relevant.jsonl --max-downloads 100
+# 续跑同一年份：沿用原名单和累计上限
+python -m src.download --resume --year 2025
+# 把累计上限增至 500；此前已达到旧上限的批次也可以继续
+python -m src.download --resume --year 2025 --max-downloads 500
+# 同步人工补回的 PDF，只检查本地，不发网络请求
+python -m src.download --refresh-manual --year 2025
 ```
 
-- **固定批次**：发起请求前先把最多 `N` 篇待尝试论文的队列提交到 SQLite。同一配置仍有未关闭批次时不能新建；同一篇尝试多个来源只占一个名额，跳过、复用和从磁盘恢复不占名额，`N` 也不是成功下载数。名单未更新时可先运行 `python -m src.screen --export-only`。
-- **续跑**：`--resume` 与 `--max-downloads` 互斥，不新建批次，也不以新论文填补队列。已从名单移除的未处理论文记为 `withdrawn`。续跑只继续可重试的工作，不重试已终止的失败；下载路径变化或访问条件改善时，用新批次（可加 `--retry-terminal`）重新考虑。
-- **获取顺序**：每篇取一份可用全文，优先 PDF 链接，其次 Elsevier 全文 API（PDF，再 XML）与 Wiley TDM，最后落地页（含 `citation_pdf_url`）和 DOI 跳转。首页预览、非全文 XML 和损坏文件不算成功；受权限限制的项记录原因，不规避出版社访问控制。凭据不随跨源重定向转发；Wiley TDM 请求进程内共享至少 5 秒间隔。
-- **共享全文**：所有配置共用 `output/downloads/` 下的 `pdf/`、`xml/`、`download_state.sqlite3`、`failures/` 和 `state/`。已校验格式和 SHA-256 的文件跨配置复用，不因链接或网络模式变化而重下；有效全文已落盘但未入账时可恢复，不做字节级续传。旧的按配置分目录的下载会一次性导入共享目录，源文件保留。
-- **并发与网络**：`--download-workers` 默认 10，只控制下载；`--delay` 是每个工作线程相邻任务的间隔。`--proxy-mode direct`（默认）不继承任何环境或系统代理；`proxy` 依次取 `--proxy-url`、`LIT_DOWNLOAD_PROXY`、`HTTPS_PROXY`/`HTTP_PROXY`，缺失时报错而不静默直连。代理凭据请放在 `.env`，不要写进命令历史。
-- **结果字段**：`acq_status` 为 `acquired`、`access_denied`、`not_found` 或 `manual_review`。
-- **退出码**：仍有可重试失败时为 `1`，批次保持未关闭；批次关闭或无可续跑批次时为 `0`（关闭不代表每篇都取得了全文）。
+- **新批与续跑**：新批次必须给出四位 `--year YYYY`。默认在 `output/screenings/` 的配置目录中查找名单：仅一份时自动使用并打印路径，多份时列出候选，要求用 `--input` 指定。`--input` 接受相对路径或绝对路径。只处理名单中该年的论文，省略 `--max-downloads` 表示不限。首跑将名单固定在 SQLite；续跑指定年份，接续该年最近的批次，不接收 `--input`，即使筛选名单已重新导出也不改变本批名单。该年最近一批没有已排队或待自动重试的论文时，可另开新批。
+- **累计上限**：`--max-downloads N` 限制进入自动尝试队列的不同论文数，不是本次新增配额，也不是成功下载数。同一篇跨路径或跨运行重试不重复计入，在排队前跳过的已校验 PDF 不占新名额。续跑省略该参数则沿用原上限；显式设置只能提高有限上限，不能把不限量的批次改为限量。此前已按旧上限完成的批次也可在同一份固定名单内继续。
+- **PDF 获取**：支持直达 PDF、经授权的 Elsevier PDF API 与 Wiley TDM、出版商落地页中的 `citation_pdf_url` 和 DOI 跳转。不下载 XML，不绕过出版商访问控制，不将登录页面、预览或损坏文件计为成功。
+- **状态与文件**：SQLite 是唯一的断点来源；同年各批共用 `output/downloads/<年份>/pdf/`，跳过已校验的 PDF 时只在本次汇总中计数。新跑或续跑遇到旧目录 `output/downloads/pdf/` 中已有的有效 PDF，会在年度目标文件不存在时复制复用，不移动或删除原件。年度目录沿用现有按年台账；更旧的不兼容台账不自动导入。
+- **并发和重试**：`--download-workers` 控制工作线程数（默认 5），`--delay` 设置每个线程相邻任务之间的间隔，`--retries` 设置单次论文尝试中每条获取路径的额外重试次数。临时错误可在续跑时自动再试；同一论文累计完成三次尝试仍未成功则转为终止失败。运行结束时若仍有待自动重试的论文，退出码为 `1`；否则为 `0`，即使还有待人工复核或因上限暂未处理的论文。
 
 ### 人工复核下载失败
 
-当前失败报告位于 `output/downloads/failures/paper_*.json`。人工只编辑其中的顶层 `status` 和 `review_note`：
+`output/downloads/<年份>/failures.jsonl` 仅列出该年仍需人工下载的终止失败，不含已成功、普通可重试失败或失败历史。每行包含标题、DOI 或链接（若有）、失败原因和 `expected_filename`。人工下载后，直接用 `expected_filename` 作为完整文件名，保存到同年份的 `pdf/`；不要把带冒号和斜杠的 DOI 原样作为 Windows 文件名。
 
-- 改为 `"excluded"`：不再计入有效下载目标或待复核数（筛选名单本身不变）。
-- 改回 `"needs_review"` 或 `"retryable"`：撤销排除。不会自动重开已关闭批次；仍为终止失败时需开新批重试。
-
-论文成功下载后，报告移到 `failures/history/`。每次运行下载（包括无批次可续跑时）都会刷新 `output/downloads/state/status.json` 中的复核统计；每批的 JSON 汇总追加到 `state/summary.jsonl`，仅供查看。
+运行 `python -m src.download --refresh-manual --year 2025` 只检查该年本地补档，不需要筛选输入或发起网络请求。文件名和 PDF 内容校验通过后，台账标记成功并刷新失败清单；坏文件或错名文件不会被认领。全部补齐时，仍保留空清单。普通 `--resume` 也会认领有效 PDF，但可能继续自动下载；已转人工的终止失败不会因续跑或同年另开新批而自动重试。
 
 ## 4. 解析与抽取（历史运行目录）
 
-这两个入口目前只读取**历史运行目录**（含 `state.jsonl`、`download_status.jsonl` 和 `pdfs/`），尚未接入上面的共享下载目录。显式运行解析时才会把校验通过的 PDF 上传到 MinerU；解析成功后可另行运行抽取，向抽取模型发送正文选段。请仅处理获准上传到这些服务的论文。
+这两个入口目前只读取**历史运行目录**（含 `state.jsonl`、`metadata.jsonl`、`screening.jsonl`、`download_status.jsonl` 和 `pdfs/`），尚未接入上面的按年下载目录。显式运行解析时才会把校验通过的 PDF 上传到 MinerU；解析成功后可另行运行抽取，向抽取模型发送正文选段。请仅处理获准上传到这些服务的论文。
 
 ```powershell
 python -m src.parse_papers output/runs/Q1_creep           # 中断后加 --resume
@@ -148,14 +140,14 @@ python -m src.parse_papers output/runs/Q1_creep --resume --retry-failed
 | `output/collects/<批次>/metadata.jsonl` | 批次内去重记录，唯一键 `paper_id` |
 | `output/collects/<批次>/state.jsonl` | 检索参数、各来源分页断点与覆盖状态（`search_coverage`） |
 | `output/collects/corpus.jsonl` | 跨批次去重并通过准入条件的主语料，筛选的唯一输入 |
-| `output/collects/not_in_corpus.jsonl`、`<批次>/not_in_corpus.jsonl` | 未入库排查清单（含 `exclusion_reasons`），与主语料互不重叠 |
+| `output/collects/not_in_corpus.jsonl` | 跨批次合并后未入库的记录（含 `exclusion_reasons`），与主语料互不重叠 |
+| `output/collects/<批次>/substandard.jsonl` | 该批次中合并后仍不满足语料准入条件的记录（含 `exclusion_reasons`） |
 | `output/screenings/<配置>/screening.sqlite3` | 筛选断点与可复用结果 |
 | `output/screenings/<配置>/<批次>/screening.jsonl`、`summary.json` | 逐篇筛选结果与批次汇总 |
-| `output/screenings/<配置>/selected.jsonl` | 累计入选名单，下载的唯一输入 |
-| `output/downloads/download_state.sqlite3` | 共享下载账本：固定批次队列与每篇全文的状态、路径、格式和哈希 |
-| `output/downloads/pdf/`、`xml/` | 各配置共享的已校验全文 |
-| `output/downloads/failures/` | 当前失败报告及成功后的历史 |
-| `output/downloads/state/` | `summary.jsonl`（批次汇总）、`status.json`（复核统计）、`migration.json`（旧目录导入记录） |
+| `output/screenings/<配置>/relevant.jsonl`、`gray.jsonl`、`exclude.jsonl` | 相关、待复核、排除三份累计名单 |
+| `output/downloads/download_state.sqlite3` | 共享下载账本：每年的固定名单、累计上限及逐篇 PDF 状态 |
+| `output/downloads/<年份>/pdf/` | 同年各批次共用的已校验 PDF |
+| `output/downloads/<年份>/failures.jsonl` | 该年当前需要人工补下载的终止失败清单，不用于续跑 |
 | 历史运行：`parse_batches.jsonl`、`parse_status.jsonl`、`parsed/<paper_key>/` | MinerU 批次断点（不含签名链接或密钥）、逐篇结果、正文 Markdown 与自校验清单 |
 | 历史运行：`extraction_status.jsonl`、`extracted/<paper_key>.json` | 逐篇抽取状态与 V2 结果：论文、力学、蠕变、工艺 |
 
@@ -163,22 +155,6 @@ python -m src.parse_papers output/runs/Q1_creep --resume --retry-failed
 - **筛选按论文恢复**：每篇结论立即提交；修改提示词后新筛选使用新配置，原批次只能在原配置下续跑。
 - **下载按论文恢复**：已校验文件不重复请求；网络错误和限流可重试。
 - 目录中的 `.run.lock` 是进程互斥锁，运行时不要删除。所有终端进度写到 stderr，不向 stdout 打印 JSON（解析与抽取除外，它们结束时打印一行 JSON 汇总）。
-
-## Windows CMD 写法
-
-提示符形如 `C:\Users\...>` 时，用双引号并转义内层引号：
-
-```cmd
-python -m src.collect --query "\"nickel-based superalloy\" AND creep" --sources arxiv --max-results 5
-```
-
-## 开发与测试
-
-```powershell
-python -B -m unittest discover -s tests -v
-```
-
-测试全部离线运行（网络请求均已替换）。解析/抽取测试需要已安装 `packages/alloy_data_extraction`，否则自动跳过。
 
 ## 许可
 

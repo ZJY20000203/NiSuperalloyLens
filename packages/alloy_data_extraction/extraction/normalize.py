@@ -288,7 +288,6 @@ def _composition(rows, source):
     if sum(values.values()) > 130:
         notes.append("Composition exceeds 130 wt%; no merged composition was accepted.")
         values, derived = {}, {}
-        unresolved = True
     if values and "at%" not in bases and not unresolved and len(balances) == 1:
         element = next(iter(balances))
         total_before_balance = sum(values.values())

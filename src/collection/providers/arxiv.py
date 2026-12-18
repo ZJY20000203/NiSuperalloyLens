@@ -27,9 +27,7 @@ def search_arxiv_raw(
 ) -> list[dict]:
     """Fetch one result page for a translated arXiv query."""
     date_range = _format_date_range(year_from, year_to)
-    # Parenthesise the native query before adding the date range: arXiv binds NOT to the
-    # clause that follows it, so an unparenthesised "AND submittedDate:[...]" after
-    # "AND NOT ..." is effectively ignored (verified: the unwrapped form returned only 2026 papers).
+    # Parenthesise the native query before adding the date range to prevent arXiv's NOT binding from breaking the date filter.
     query = f"({native_query}) AND {date_range}" if date_range else native_query
     params = {
         "search_query": query,

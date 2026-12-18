@@ -24,7 +24,7 @@ class _CollectHelp(argparse.HelpFormatter):
 
 def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="collect.py", add_help=False, allow_abbrev=False, formatter_class=_CollectHelp,
+        prog="python -m src.collect", add_help=False, allow_abbrev=False, formatter_class=_CollectHelp,
         usage="%(prog)s [--help] [--query] [--sources] [--year-from] [--year-to]\n"
               "                  [--max-results] [--search-workers] [--collect-dir] [--resume]",
         description="Collect literature metadata (full-text not downloaded).",
@@ -35,8 +35,7 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--year-from", type=int, help="Earliest year, inclusive (default: no lower limit)")
     ap.add_argument("--year-to", type=int, help="Latest year, inclusive (default: no upper limit)")
     ap.add_argument("--max-results", type=int, dest="max_results_per_source",
-                    help="Total raw-record limit per source, not incremental. "
-                         "Use a larger total value with --resume to fetch more records.")
+                    help="Total raw-record limit per source, not incremental; raise it with --resume to fetch more")
     ap.add_argument("--search-workers", type=int,
                     help="Max concurrent source workers (single: default 1; multiple: required)")
     ap.add_argument("--collect-dir", type=pathlib.Path, help="Directory path for the collection run when resuming")

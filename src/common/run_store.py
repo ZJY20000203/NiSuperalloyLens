@@ -176,7 +176,7 @@ def require_collected(run_dir: Path) -> dict:
     state = read_state(run_dir)
     header = state.get('collect', state.get('run'))
     if not header or header.get('status') != 'done':
-        raise ValueError(f'{run_dir}: collection is not complete; run src.collect or migrate legacy metadata first')
+        raise ValueError(f'{run_dir}: collection is not complete; run python -m src.collect or migrate legacy metadata first')
     if header.get('schema_version') != SCHEMA_VERSION:
         raise ValueError(f'{run_dir}: unsupported run schema')
     if not (run_dir / 'metadata.jsonl').is_file():

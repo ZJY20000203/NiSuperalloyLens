@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import pathlib
 from typing import Iterable
-from urllib.parse import urlsplit
 
 from src.collection.settings import saved_batch_config
 from src.common import records, run_store
-from src.common.urls import host_matches
 
 NOT_IN_CORPUS = "not_in_corpus.jsonl"
-_SCOPUS_DOMAINS = ("scopus.com", "scopus.net.cn")
+SUBSTANDARD = "substandard.jsonl"
 
 
 def merge_into(by_id: dict[str, dict], rows: Iterable[dict]) -> None:
@@ -20,16 +18,12 @@ def merge_into(by_id: dict[str, dict], rows: Iterable[dict]) -> None:
         by_id[pid] = records.merge_records(by_id[pid], row) if pid in by_id else row
 
 
-def has_download_route(record: dict) -> bool:
-    """A DOI or any non-Scopus link may lead to full text; a Scopus record page cannot."""
-    return bool(records.doi_for(record)) or any(
-        not host_matches(urlsplit(link["url"]).hostname, *_SCOPUS_DOMAINS) for link in record.get("links", []))
-
-
 def exclusion_reasons(record: dict) -> list[str]:
-    reasons = [f"missing_{field}" for field in ("paper_id", "title", "abstract", "sources") if not record[field]]
-    if not has_download_route(record):
-        reasons.append("no_download_route")
+    """Gate on missing content or explicitly typed notices, independent of downloadability."""
+    reasons = [f"missing_{field}" for field in ("title", "abstract") if not records.clean_text(record.get(field))]
+    doc_type = records.normalize_doc_type(record.get("doc_type"))
+    if doc_type in records.EXCLUDED_DOC_TYPES:
+        reasons.append(f"doc_type:{doc_type}")
     return reasons
 
 
@@ -63,10 +57,6 @@ def write_metadata(path: pathlib.Path, by_id: dict[str, dict]) -> None:
     run_store.write_jsonl(path, (by_id[pid] for pid in sorted(by_id)))
 
 
-def without_doc_type(row: dict) -> dict:
-    return {key: value for key, value in row.items() if key != "doc_type"}
-
-
 def _completed_batches(root: pathlib.Path):
     for batch in sorted(root.iterdir()):
         if not batch.is_dir() or batch.is_symlink() or batch.resolve() != batch:
@@ -78,7 +68,7 @@ def _completed_batches(root: pathlib.Path):
 
 
 def update_corpus(root: pathlib.Path) -> tuple[int, int, dict[pathlib.Path, int]]:
-    """Rebuild corpus.jsonl and every not-in-corpus report; return (eligible, excluded, excluded per batch)."""
+    """Rebuild corpus and exclusion reports; return (eligible, excluded, excluded per batch)."""
     by_id: dict[str, dict] = {}
     batch_ids: dict[pathlib.Path, tuple[str, ...]] = {}
     with run_store.run_lock(root, timeout=60):
@@ -87,7 +77,7 @@ def update_corpus(root: pathlib.Path) -> tuple[int, int, dict[pathlib.Path, int]
             if len(batch_rows) != header.get("records_after_dedupe"):
                 raise ValueError(f"completed collection metadata count mismatch in {batch}")
             batch_ids[batch] = tuple(batch_rows)
-            merge_into(by_id, map(without_doc_type, batch_rows.values()))
+            merge_into(by_id, batch_rows.values())
         merged_aliases = merge_scopus_aliases(by_id)
         eligible, excluded = {}, {}
         for paper_id, row in by_id.items():
@@ -100,6 +90,6 @@ def update_corpus(root: pathlib.Path) -> tuple[int, int, dict[pathlib.Path, int]
         batch_excluded = {}
         for batch, paper_ids in batch_ids.items():
             excluded_ids = {merged_aliases.get(pid, pid) for pid in paper_ids}.intersection(excluded)
-            write_metadata(batch / NOT_IN_CORPUS, {pid: excluded[pid] for pid in excluded_ids})
+            write_metadata(batch / SUBSTANDARD, {pid: excluded[pid] for pid in excluded_ids})
             batch_excluded[batch] = len(excluded_ids)
     return len(eligible), len(excluded), batch_excluded

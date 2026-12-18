@@ -1,4 +1,4 @@
-"""Extract structured alloy data from committed MinerU Markdown."""
+"""Extract structured alloy data from committed MinerU Markdown in a legacy pipeline run."""
 from __future__ import annotations
 
 import argparse
@@ -146,7 +146,7 @@ def run_extract(run_dir: Path, *, resume: bool = False, extractor=None, api_key:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('run_dir', type=Path)
+    ap.add_argument('run_dir', type=Path, help='Legacy run directory previously processed by src.parse_papers')
     ap.add_argument('--resume', action='store_true')
     args = ap.parse_args(argv)
     try:

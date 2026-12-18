@@ -7,21 +7,22 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from time import monotonic
 from typing import Callable, Iterator
 
 from src.common import records, run_store
 from src.common.paths import CORPUS, SCREEN_ROOT
-from src.common.progress import Progress
+from src.common.progress import Progress, grid
 from src.screening.classify import prompts
 from src.screening.classify.base import Classifier
 from src.screening.classify.llm import LLMClassifier, render_prompt
-from src.screening.rules import can_reuse, classifier_identity, evidence_for, input_fingerprint, manual_fingerprint
+from src.screening.rules import can_reuse, classifier_identity, evidence_for, input_fingerprint
 from src.screening.store import Store, is_positive_int64
 
-_MANUAL_HASH = manual_fingerprint()
 _BATCH = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}_S[1-9][0-9]*")
 _RESERVED = re.compile(r"CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]", re.IGNORECASE)
-_KEEP = {"relevant", "gray"}
+# Map each public roster name to its stored judgment label.
+_ROSTERS = ("relevant", "gray", "exclude")
 _RENDER_VERSION = 1  # Bump if historical prompt rendering can no longer be reproduced.
 
 
@@ -54,7 +55,7 @@ def _automatic_name(identity_data: dict, *, legacy: bool = False) -> str:
     return f"{model}-{prompt}"
 
 
-def _automatic_profile(root: Path, identity_data: dict, identity: str, *, existing_only: bool = False) -> str:
+def _automatic_profile(root: Path, identity_data: dict, identity: str) -> str:
     short = _automatic_name(identity_data)
     suffixed = f"{short}_{identity[:12]}"
     legacy = f"{_automatic_name(identity_data, legacy=True)}_{identity[:12]}"
@@ -62,12 +63,10 @@ def _automatic_profile(root: Path, identity_data: dict, identity: str, *, existi
     for name in dict.fromkeys((short, suffixed, legacy)):
         db_path = run_store.artifact_path(_profile_path(root, name), "screening.sqlite3")
         if db_path.exists():
-            with Store(db_path, None, read_only=existing_only) as store:
+            with Store(db_path, None) as store:
                 if store.identity == identity:
                     return name
             occupied.add(name)
-    if existing_only:
-        raise ValueError("no screening profile matches the current configuration; run python -m src.screen first")
     if short not in occupied:
         return short
     if suffixed not in occupied:
@@ -120,20 +119,6 @@ def _automatic_export_profile(root: Path) -> str:
     raise ValueError("cannot choose a screening configuration; use a complete --screen-dir path")
 
 
-def resolve_download_profile(root: Path = SCREEN_ROOT, *, require_export: bool = True) -> Path:
-    """Find the current LLM profile's published export without creating or changing it."""
-    from src.common.config import DF_BASE_URL, DF_MODEL_ID
-
-    if not DF_MODEL_ID or not DF_BASE_URL:
-        raise ValueError("download requires DF_MODEL_ID and DF_BASE_URL to identify the screening configuration")
-    data = LLMClassifier.identity_for(DF_MODEL_ID, DF_BASE_URL)
-    name = _automatic_profile(root, data, records.fingerprint(data), existing_only=True)
-    directory = _profile_path(root, name)
-    if require_export and not run_store.artifact_path(directory, "selected.jsonl").is_file():
-        raise ValueError(f"screening profile {name} has no selected.jsonl; run python -m src.screen --export-only first")
-    return directory
-
-
 def _guard_short_batch(root: Path, profile: str, batch: str) -> None:
     """Require explicit selection when a short ID can refer to another profile."""
     for name, path in _profile_databases(root):
@@ -172,33 +157,33 @@ def _corpus_rows(path: Path) -> Iterator[dict]:
 
 
 def _input_hash(record: dict, identity: str, cache_input: Callable | None) -> str:
-    if not record["abstract"]:
-        return _MANUAL_HASH
     return input_fingerprint(identity, evidence_for(record), cache_input)
 
 
-def _pick(store: Store, corpus: Path, limit: int, cache_input: Callable | None, stats: Counter,
-          paper_ids: frozenset | None = None) -> Iterator[dict]:
+def _pick(store: Store, corpus: Path, cache_input: Callable | None, stats: Counter, *,
+          limit: int | None, year: int | None, batch: str | None = None) -> Iterator[dict]:
+    """Queue up to limit papers not already pinned and without a reusable judgment."""
+    if limit == 0:
+        return
+    wanted = None if year is None else str(year)
     for record in _corpus_rows(corpus):
-        if paper_ids is not None and record["paper_id"] not in paper_ids:
-            continue
-        if paper_ids is not None:
-            stats["listed_found"] += 1
-        # Manual outcomes do not spend the model allowance, even after it is exhausted.
-        if record["abstract"] and stats["planned_model"] >= limit:
+        if limit is not None and stats["queued"] >= limit:
+            return
+        if wanted is not None and record.get("year") != wanted:
             continue
         pid = record["paper_id"]
-        status = "done" if record["abstract"] else "manual"
+        if batch is not None and store.batch_contains(batch, pid):
+            continue
         digest = _input_hash(record, store.identity, cache_input)
-        if can_reuse(store.reusable(pid, digest) or {}, digest, status):
+        if can_reuse(store.reusable(pid, digest) or {}, digest):
             stats["skipped_existing"] += 1
             continue
-        stats["planned_model" if status == "done" else "planned_manual"] += 1
+        stats["queued"] += 1
         yield {"paper_id": pid, "input_hash": digest, "record": record}
 
 
 def _export_batch(store: Store, profile_dir: Path, batch: str) -> Counter:
-    hidden = {"model", "prompt_version", "method", "input_hash"}
+    hidden = {"model", "prompt_version", "method", "input_hash", "elapsed_s", "facets"}
     counts = Counter()
     rows = store.batch_items(batch)  # validate batch before writing any output
     batch_dir = run_store.artifact_path(profile_dir, batch)
@@ -209,60 +194,90 @@ def _export_batch(store: Store, profile_dir: Path, batch: str) -> Counter:
             result = item["result"]
             if result is None:
                 counts["pending"] += 1
-            else:
-                counts[result["status"]] += 1
-                if result["status"] == "done":
-                    counts[result["label"]] += 1
-                elapsed = result.get("elapsed_s")
-                row = {"paper_id": item["paper_id"], "status": result["status"],
-                       "label": result["label"], "elapsed_s": round(elapsed, 2) if elapsed is not None else None,
-                       "reason": result["reason"]}
-                row.update((key, value) for key, value in {**item["record"], **result}.items()
-                           if key not in row and key not in hidden)
-                row["input_hash"] = item["input_hash"]
-                yield row
+                continue
+            counts[result["status"]] += 1
+            if result["status"] == "done":
+                counts[result["label"]] += 1
+            row = {"paper_id": item["paper_id"], "status": result["status"], "label": result["label"]}
+            if "facets" in result:
+                row["facets"] = result["facets"]
+            row["reason"] = result["reason"]
+            row.update((key, value) for key, value in {**item["record"], **result}.items()
+                       if key not in row and key not in hidden)
+            row["input_hash"] = item["input_hash"]
+            yield row
 
     batch_dir.mkdir(exist_ok=True)
     run_store.write_jsonl(target, merged())
     return counts
 
 
-def _export_selected(store: Store, profile_dir: Path, corpus: Path,
-                     cache_input: Callable | None) -> tuple[int, int, int]:
-    """Write kept papers in download order: all relevant rows, then all gray rows.
+def _current_verdicts(store: Store, corpus: Path, cache_input: Callable | None) -> tuple[dict, dict]:
+    """Judgments whose input still matches the corpus, and per-year total/remaining counts."""
+    verdicts, by_year = {}, {}
+    for record in _corpus_rows(corpus):
+        pid = record["paper_id"]
+        year = by_year.setdefault(record.get("year") or "unknown", {"total": 0, "remaining": 0})
+        year["total"] += 1
+        if store.has_judgment(pid):  # skip hashing papers that were never judged
+            digest = _input_hash(record, store.identity, cache_input)
+            row = store.reusable(pid, digest) or {}
+            if can_reuse(row, digest):
+                verdicts[pid] = row
+                continue
+        year["remaining"] += 1
+    return verdicts, dict(sorted(by_year.items()))
 
-    The downloader processes selected.jsonl in file order, so relevant papers are
-    fetched first; download_priority (1 relevant, 2 gray) records the same intent.
-    """
-    count = remaining = missing_abstract = 0
 
-    def selected():
-        nonlocal count, remaining, missing_abstract
-        for priority, wanted in enumerate(("relevant", "gray"), 1):
-            first_pass = priority == 1
-            for record in _corpus_rows(corpus):
-                pid = record["paper_id"]
-                if not record["abstract"]:
-                    missing_abstract += first_pass
-                    continue
-                if not store.has_judgment(pid):
-                    remaining += first_pass
-                    continue
-                digest = _input_hash(record, store.identity, cache_input)
-                row = store.reusable(pid, digest) or {}
-                if not can_reuse(row, digest, "done"):
-                    remaining += first_pass
-                elif row["label"] == wanted and wanted in _KEEP:
-                    count += 1
-                    out = {"paper_id": pid, "label": row["label"], "download_priority": priority,
-                           "title": record["title"], **record, "input_hash": digest,
-                           "source_batch": row["source_batch"], "screen_reason": row["reason"]}
-                    if isinstance(row.get("facets"), dict):
-                        out["facets"] = row["facets"]
-                    yield out
+def _roster_rows(corpus: Path, verdicts: dict, label: str) -> Iterator[dict]:
+    """Judged records of one label, in corpus order."""
+    for record in _corpus_rows(corpus):
+        verdict = verdicts.get(record["paper_id"])
+        if verdict is None or verdict["label"] != label:
+            continue
+        row = {"paper_id": record["paper_id"], "label": label}
+        if isinstance(verdict.get("facets"), dict):
+            row["facets"] = verdict["facets"]
+        row["screen_reason"] = verdict["reason"]
+        row.update({**record, "input_hash": verdict["input_hash"], "source_batch": verdict["source_batch"]})
+        yield row
 
-    run_store.write_jsonl(run_store.artifact_path(profile_dir, "selected.jsonl"), selected())
-    return count, remaining, missing_abstract
+
+def _export_corpus(store: Store, profile_dir: Path, corpus: Path, cache_input: Callable | None) -> dict:
+    """Publish one JSONL roster per judgment label and tally current corpus coverage."""
+    verdicts, by_year = _current_verdicts(store, corpus, cache_input)
+    for label in _ROSTERS:
+        run_store.write_jsonl(run_store.artifact_path(profile_dir, f"{label}.jsonl"), _roster_rows(corpus, verdicts, label))
+    labels = Counter(row["label"] for row in verdicts.values())
+    return {"total": sum(year["total"] for year in by_year.values()),
+            **{label: labels[label] for label in _ROSTERS},
+            "remaining": sum(year["remaining"] for year in by_year.values()), "by_year": by_year}
+
+
+def _corpus_report(tally: dict) -> str:
+    cells = [f"{year}: {counts['remaining']}/{counts['total']}" for year, counts in tally["by_year"].items()]
+    return (f"Corpus {tally['total']} = {tally['relevant']} relevant + {tally['gray']} gray + {tally['exclude']} exclude"
+            f" + {tally['remaining']} remaining\n" + grid("Remaining per year (remaining/total):", cells))
+
+
+def _batch_summary(result: dict, settings: dict) -> dict:
+    """Keep the on-disk summary scoped to the batch and its publication year."""
+    summary = {
+        "profile": result["profile"], "screen_dir": result["screen_dir"],
+        "batch": {
+            "id": result["batch"], "max_papers": settings["limit"], "queued_total": result["planned"],
+            "screen_workers": settings["workers"],
+            **{key: result[key] for key in ("done", "failed", "pending", "complete", "labels")},
+        },
+    }
+    year = settings["year"]
+    if year is not None:
+        coverage = result["corpus"]["by_year"].get(str(year), {"total": 0, "remaining": 0})
+        summary["year_coverage"] = {"year": year, **coverage, "complete": coverage["remaining"] == 0}
+    summary["last_run"] = {key: result[key] for key in ("export_only", "attempted", "reused")}
+    if result.get("interrupted"):
+        summary["last_run"]["interrupted"] = True
+    return summary
 
 
 def _profile_metadata(classifier: Classifier) -> dict:
@@ -281,62 +296,53 @@ def _offline_cache_input(store: Store) -> Callable:
     return lambda evidence: {"prompt": render_prompt(evidence, identity["rubric"])}
 
 
-def _summary_workers(profile_dir: Path, batch: str) -> int | None:
-    """Recover settings for runs that predate SQLite worker persistence."""
-    path = run_store.artifact_path(profile_dir, f"{batch}/summary.json")
-    try:
-        with path.open(encoding="utf-8") as stream:
-            summary = json.load(stream)
-    except (FileNotFoundError, ValueError):
-        return None
-    if isinstance(summary, dict) and summary.get("batch") == batch:
-        value = summary.get("screen_workers")
-        if is_positive_int64(value):
-            return value
-    return None
+def check_options(*, screen_dir: str | Path | None = None, limit: int | None = None, year: int | None = None,
+                  workers: int | None = None, resume: bool = False, export_only: bool = False) -> None:
+    """Reject option combinations before any file or model access."""
+    if export_only:
+        if resume or limit is not None or year is not None or workers is not None:
+            raise ValueError("--export-only cannot be combined with --resume, --max-papers, --year or --screen-workers")
+        return
+    if workers is not None and not is_positive_int64(workers):
+        raise ValueError("--screen-workers must be a positive 64-bit integer")
+    if limit is not None and not is_positive_int64(limit):
+        raise ValueError("--max-papers must be a positive 64-bit integer")
+    if resume:
+        if screen_dir is None:
+            raise ValueError("--resume requires --screen-dir")
+        if year is not None:
+            raise ValueError("--resume uses the saved year; do not pass --year")
+        return
+    if screen_dir is not None:
+        raise ValueError("--screen-dir is only allowed with --resume or --export-only")
+    if limit is None and year is None:
+        raise ValueError("new screening requires --max-papers N, --year YYYY, or both")
+    if year is not None and (type(year) is not int or not 1000 <= year <= 9999):
+        raise ValueError("--year must be a four-digit year")
+    if workers is None:
+        raise ValueError("new screening requires --screen-workers")
 
 
-def run_corpus_screen(profile: str | None = None, classifier: Classifier | None = None, *, limit: int | None = None,
-                      screen_dir: str | Path | None = None, batch: str | None = None,
+def run_corpus_screen(profile: str | None = None, classifier: Classifier | None = None, *,
+                      limit: int | None = None, year: int | None = None, screen_dir: str | Path | None = None,
                       resume: bool = False, export_only: bool = False, timeout: float = 120.0,
                       max_attempts: int = 3, workers: int | None = None,
-                      corpus: Path = CORPUS, root: Path = SCREEN_ROOT,
-                      paper_ids: frozenset | set | None = None) -> dict:
+                      corpus: Path = CORPUS, root: Path = SCREEN_ROOT) -> dict:
     """Create, resume, or export a profile batch; never write to collection directories.
 
-    paper_ids restricts a new batch to those corpus records (e.g. a gold set); when
-    given without limit, every listed paper is queued.
+    A new batch queues up to limit papers without a reusable judgment, only from
+    one publication year when year is given; with a year and no limit it queues
+    every such paper of that year. Resume keeps the pinned queue and appends
+    eligible papers up to the saved (or raised) total limit.
     """
-    root = Path(root)
-    if paper_ids is not None:
-        if resume or export_only:
-            raise ValueError("--paper-ids only applies to a new screening batch")
-        paper_ids = frozenset(paper_ids)
-        if not paper_ids:
-            raise ValueError("--paper-ids file contains no paper IDs")
-        if limit is None:
-            limit = len(paper_ids)
-    if batch is not None and screen_dir is not None:
-        raise ValueError("specify only one screening batch")
+    check_options(screen_dir=screen_dir, limit=limit, year=year, workers=workers,
+                  resume=resume, export_only=export_only)
+    started = monotonic()
+    root, corpus = Path(root), Path(corpus)
+    batch = None
     if screen_dir is not None:
         profile, batch = _screen_target(root, profile, screen_dir)
-    if batch is not None and not _BATCH.fullmatch(batch):
-        raise ValueError("--screen-dir must have the form YYYY-MM-DD_S1")
-    if not export_only and workers is not None and not is_positive_int64(workers):
-        raise ValueError("--screen-workers must be a positive 64-bit integer")
-    if not (resume or export_only) and workers is None:
-        raise ValueError("new screening requires --screen-workers")
-    if export_only:
-        if resume or limit is not None:
-            raise ValueError("--export-only cannot be combined with --resume or --max-papers")
-    elif resume:
-        if batch is None or limit is not None:
-            raise ValueError("--resume requires --screen-dir and cannot change --max-papers")
-    elif batch is not None or not is_positive_int64(limit):
-        raise ValueError("new screening requires --max-papers N (positive integer); --screen-dir is allocated automatically")
-
-    corpus = Path(corpus)
-    if not resume and not corpus.is_file():
+    if not corpus.is_file():
         raise FileNotFoundError(f"missing deduplicated corpus: {corpus}")
     if not export_only and classifier is None:
         classifier = LLMClassifier(retries=max_attempts, timeout=timeout)
@@ -373,65 +379,63 @@ def run_corpus_screen(profile: str | None = None, classifier: Classifier | None 
                 raise ValueError("model, service or prompt changed for this profile; restore its configuration or use a new profile")
             if export_only and classifier is None:
                 cache_input = _offline_cache_input(store)
-            if batch is not None and not store.batch_exists(batch):
-                raise ValueError(f"unknown screening batch: {batch}")
-            if not export_only:
-                if resume and workers is None:
-                    workers = store.batch_workers(batch) or _summary_workers(profile_dir, batch)
-                    if workers is None:
-                        raise ValueError("this batch has no saved worker count; specify --screen-workers N once to resume")
-                if workers > 1 and type(classifier) is LLMClassifier and classifier.uses_custom_session:
-                    raise ValueError("a custom model session requires --screen-workers 1")
+            if batch is not None:
+                saved = store.batch_settings(batch)  # also rejects an unknown batch
+                year = saved["year"]
                 if resume:
-                    store.save_batch_workers(batch, workers)
-                else:
-                    batch = store.new_batch(date.today().isoformat(), limit,
-                                            _pick(store, corpus, limit, cache_input, stats, paper_ids),
-                                            workers=workers)
+                    if limit is not None and (saved["limit"] is None or limit < saved["limit"]):
+                        raise ValueError("--max-papers cannot be lowered on resume (including an unlimited batch)")
+                    if limit is None:
+                        limit = saved["limit"]
+                    if workers is None:
+                        workers = saved["workers"]
+            if not export_only and workers > 1 and type(classifier) is LLMClassifier and classifier.uses_custom_session:
+                raise ValueError("a custom model session requires --screen-workers 1")
+            if resume:
+                slots = None if limit is None else limit - store.batch_size(batch)
+                store.extend_batch(batch, _pick(store, corpus, cache_input, stats, limit=slots, year=year, batch=batch),
+                                   workers=workers, limit=limit)
+            elif not export_only:
+                batch = store.new_batch(date.today().isoformat(),
+                                        _pick(store, corpus, cache_input, stats, limit=limit, year=year),
+                                        workers=workers, limit=limit, year=year)
             planned = store.batch_size(batch) if batch is not None else 0
             batch_path = (root / profile / batch).as_posix() if batch is not None else None
 
             def finish(*, interrupted: bool = False) -> dict:
                 counts = _export_batch(store, profile_dir, batch) if batch is not None else Counter()
-                selected, remaining, missing_abstract = _export_selected(store, profile_dir, corpus, cache_input)
                 result = {
-                    "profile": profile, "batch": batch, "screen_dir": batch_path,
+                    "profile": profile, "batch": batch, "screen_dir": batch_path, "year": year,
                     "screen_workers": None if export_only else workers,
                     "complete": not (counts["failed"] or counts["pending"]), "export_only": export_only,
-                    "planned": planned, "done": counts["done"], "manual": counts["manual"],
-                    "failed": counts["failed"], "pending": counts["pending"], "selected": selected,
-                    "remaining_model_papers": remaining, "corpus_missing_abstract": missing_abstract,
-                    "attempted": stats["attempted"], "reused": stats["reused"],
+                    "planned": planned, "done": counts["done"], "failed": counts["failed"],
+                    "pending": counts["pending"], "attempted": stats["attempted"], "reused": stats["reused"],
                     "skipped_existing": stats["skipped_existing"],
-                    "labels": {label: counts[label] for label in ("relevant", "gray", "irrelevant")},
+                    "labels": {label: counts[label] for label in _ROSTERS},
+                    "corpus": _export_corpus(store, profile_dir, corpus, cache_input),
                 }
                 if interrupted:
                     result["interrupted"] = True
                 if batch is not None:
                     target = run_store.artifact_path(profile_dir, f"{batch}/summary.json")
                     if not export_only or not target.exists():
-                        run_store.write_json(target, result)
+                        run_store.write_json(target, _batch_summary(result, store.batch_settings(batch)))
                 return result
 
             if not export_only:
                 if resume:
-                    start = f"Screening resumed: {planned} papers in the saved batch"
+                    start = f"Screening resumed: {planned} papers in batch ({stats['queued']} newly queued)"
+                elif limit is not None and stats["queued"] < limit:
+                    start = f"Screening started: requested up to {limit} papers; only {stats['queued']} need screening"
                 else:
-                    model_count = stats["planned_model"]
-                    if model_count < limit:
-                        start = f"Screening started: requested up to {limit} papers; only {model_count} need model screening"
-                    else:
-                        start = f"Screening started: {model_count} papers queued for model screening"
-                    if stats["planned_manual"]:
-                        start += f"; {stats['planned_manual']} newly queued for manual review"
-                    if paper_ids is not None and stats["listed_found"] < len(paper_ids):
-                        start += (f"; {len(paper_ids) - stats['listed_found']} of {len(paper_ids)} "
-                                  "listed paper IDs are not in the corpus")
-                progress.emit("stage_start", f"{start} (workers: {workers})\n                    Batch: {batch_path}")
+                    start = f"Screening started: {stats['queued']} papers queued"
+                if year is not None:
+                    start += f" from {year}"
+                progress.emit("stage_start", f"{start} (workers: {workers})\nBatch: {batch_path}")
                 try:
                     from src.screening.workers import screen_batch
 
-                    screen_batch(store, batch, classifier, stats, progress, workers=workers)
+                    screen_batch(store, batch, classifier, stats, progress, workers=workers, resume=resume)
                 except KeyboardInterrupt:
                     try:
                         finish(interrupted=True)
@@ -445,15 +449,13 @@ def run_corpus_screen(profile: str | None = None, classifier: Classifier | None 
         raise RuntimeError(f"screening database error: {type(exc).__name__}") from exc
 
     if export_only:
-        message = f"Export complete: {summary['selected']} selected papers"
+        message = "Export complete"
     else:
         labels = summary["labels"]
         message = (f"Batch summary: {labels['relevant']} relevant, {labels['gray']} gray, "
-                   f"{labels['irrelevant']} excluded, {summary['manual']} manual review, {summary['failed']} failed")
+                   f"{labels['exclude']} exclude, {summary['failed']} failed;"
+                   f" this run elapsed: {monotonic() - started:.2f} s")
         if summary["pending"]:
             message += f", {summary['pending']} not processed"
-    message += f"\n                    Remaining papers needing model screening: {summary['remaining_model_papers']}"
-    if summary["corpus_missing_abstract"]:
-        message += f"\n                    Papers still missing an abstract in the corpus: {summary['corpus_missing_abstract']}"
-    progress.emit("stage_end", message)
+    progress.emit("stage_end", f"{message}\n{_corpus_report(summary['corpus'])}")
     return summary

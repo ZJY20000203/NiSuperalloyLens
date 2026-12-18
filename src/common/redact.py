@@ -2,7 +2,7 @@
 
 requests includes the full URL in HTTPError text, and some clients (for example
 the Springer client) pass the API key as a query parameter, so an error message
-can contain the key. Anything written to logs or printed goes through redact().
+can contain the key. Use redact() before reporting those errors.
 """
 
 import re

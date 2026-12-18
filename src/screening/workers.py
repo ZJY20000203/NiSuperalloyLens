@@ -13,12 +13,12 @@ from src.screening.classify.llm import FatalClassificationError, LLMClassifier, 
 from src.screening.rules import can_reuse, evidence_for, failure_reason, verdict_fields
 from src.screening.store import Store
 
-_OUTCOMES = {"relevant": "relevant", "gray": "gray", "irrelevant": "excluded",
-             "manual": "manual review (missing abstract)", "failed": "failed (retry on resume)"}
+_OUTCOMES = {"relevant": "relevant", "gray": "gray", "exclude": "exclude",
+             "failed": "failed (retry on resume)"}
 
 
 def screen_batch(store: Store, batch: str, classifier: Classifier, stats: Counter,
-                 progress: Progress, *, workers: int) -> None:
+                 progress: Progress, *, workers: int, resume: bool) -> None:
     """Screen pinned items with at most 'workers' outstanding model requests.
 
     The calling thread alone looks up and saves results. A model slot is only
@@ -32,19 +32,43 @@ def screen_batch(store: Store, batch: str, classifier: Classifier, stats: Counte
     workers. An LLM with an injected session requires a single worker; custom
     classifiers shared across multiple workers must be thread-safe.
 
-    Progress counts each handled item against the full pinned queue, including
-    reused and manual outcomes. It stops short if some items were not reached.
+    Progress counts only items needing a model call on this run. Reuse on
+    resume is counted separately before dispatch.
     """
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
 
     total = store.batch_size(batch)
     items = iter(store.batch_items(batch))
-    thread_state = local()
     clone_llm = workers > 1 and type(classifier) is LLMClassifier
     if clone_llm and classifier.uses_custom_session:
         raise ValueError("an LLMClassifier with an injected session requires workers=1")
 
+    if resume:
+        reused = Counter()
+        for item in items:
+            pid, digest = item["paper_id"], item["input_hash"]
+            saved = item["result"] or {}
+            if not can_reuse(saved, digest):
+                saved = store.reusable(pid, digest) or {}
+                if not can_reuse(saved, digest):
+                    continue
+                # Another batch may have completed this input while this one was paused.
+                store.save_result(batch, saved)
+            stats["reused"] += 1
+            reused[saved["label"]] += 1
+        reused_total = reused.total()
+        total -= reused_total
+        progress.emit("reuse_summary", f"Reused: {reused_total} papers "
+                      f"({reused['relevant']} relevant, {reused['gray']} gray, "
+                      f"{reused['exclude']} exclude); {total} to screen")
+        # Re-read in pinned order instead of holding all pending abstracts in memory.
+        items = (item for item in store.batch_items(batch)
+                 if not can_reuse(item["result"] or {}, item["input_hash"]))
+    if not total:
+        return
+
+    thread_state = local()
     stop = Event()
     dispatch_lock = Lock()
 
@@ -81,14 +105,12 @@ def screen_batch(store: Store, batch: str, classifier: Classifier, stats: Counte
 
     completed = 0
 
-    def report(row, *, reused=False, timed_out=False):
+    def report(row, *, timed_out=False):
         nonlocal completed
         completed += 1
         decision = row["label"] if row["status"] == "done" else row["status"]
         outcome = "failed (timeout; retry on resume)" if timed_out else _OUTCOMES[decision]
-        if reused:
-            outcome = f"reused: {outcome}"
-        progress.emit("paper_result", f"{completed}/{total} {outcome}")
+        progress.emit("paper_result", f"{completed}/{total} {outcome} ({row['elapsed_s']:.2f} s)")
 
     pending = set()
     fatal_reported = False
@@ -122,29 +144,7 @@ def screen_batch(store: Store, batch: str, classifier: Classifier, stats: Counte
                     exhausted = True
                     continue
                 pid, digest, record = item["paper_id"], item["input_hash"], item["record"]
-                expected = "done" if record["abstract"] else "manual"
-                saved = item["result"] or {}
-                if can_reuse(saved, digest, expected):
-                    stats["reused"] += 1
-                    report(saved, reused=True)
-                    continue
-                cached = store.reusable(pid, digest) or {}
-                if stop.is_set():
-                    continue
-                if can_reuse(cached, digest, expected):
-                    # Another batch may have completed this input while this one was paused.
-                    store.save_result(batch, cached)
-                    stats["reused"] += 1
-                    report(cached, reused=True)
-                    continue
-
-                row = {"paper_id": pid, "input_hash": digest, "status": expected, "label": None}
-                if expected == "manual":
-                    row.update(reason="missing abstract; requires manual review", elapsed_s=0.0)
-                    store.save_result(batch, row)
-                    report(row)
-                    continue
-
+                row = {"paper_id": pid, "input_hash": digest, "status": "done", "label": None}
                 evidence = evidence_for(record)
                 with dispatch_lock:
                     if stop.is_set():

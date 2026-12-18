@@ -1,15 +1,15 @@
-"""Abstract screening with an LLM (OpenAI-compatible chat endpoint).
+"""Abstract screening with an LLM.
 
-Each record is judged from its title, journal, year and abstract with the prompt
-selected by SCREEN_PROMPT_VERSION (see prompts.py). Clear non-research items
-(retractions, errata, ...) are excluded by rule first, without a model call.
+Each record is judged from its title and abstract with the prompt selected by
+SCREEN_PROMPT_VERSION (see prompts.py). All versions share the Q0-Q4 decision
+tree; they differ in material guidance, boundary cases, and output detail.
 
 Tier -> label:  include -> relevant (kept, downloaded first)
-                gray    -> gray     (kept, downloaded after relevant)
-                exclude -> irrelevant (dropped)
+                gray    -> gray     (kept, reviewed later)
+                exclude -> exclude (dropped)
 
-Configuration from the project .env: DF_API_KEY (never logged), DF_MODEL_ID,
-DF_BASE_URL. Request settings are fixed below.
+Configuration from the project .env: DF_API_KEY, DF_MODEL_ID, DF_BASE_URL.
+Request settings are fixed below.
 """
 
 from __future__ import annotations
@@ -28,12 +28,11 @@ from urllib3.exceptions import ReadTimeoutError
 
 from . import prompts
 from .base import Classifier, ClassificationError, Verdict
-from .prefilter import PREFILTER_VERSION, prefilter
 
 MAX_TOKENS = 6000
 TEMPERATURE = 0.0
 RESPONSE_VERSION = 3
-TIER_TO_LABEL = {"include": "relevant", "gray": "gray", "exclude": "irrelevant"}
+TIER_TO_LABEL = {"include": "relevant", "gray": "gray", "exclude": "exclude"}
 
 _FATAL_HTTP_STATUSES = {400, 401, 403, 404, 422}
 _TRANSIENT_HTTP_STATUSES = {408, 425, 429}
@@ -49,7 +48,7 @@ class TerminalClassificationTimeout(ClassificationError):
 
 def render_prompt(record: dict[str, Any], rubric: str) -> str:
     """Substitute once: metadata must not expand placeholders inside itself."""
-    return re.sub(r"\{(title|journal|year|abstract)\}",
+    return re.sub(r"\{(title|abstract)\}",
                   lambda m: str(record.get(m[1]) or "").strip(), rubric)
 
 
@@ -87,13 +86,24 @@ def _chat_endpoint(base_url: str) -> str:
     return base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
 
 
+def _tags(value: Any, limit: int = 5, max_words: int = 4) -> list[str]:
+    """Short tags: unique, at most `limit`, each at most `max_words` words; others dropped."""
+    if not isinstance(value, list):
+        return []
+    tags: dict[str, None] = {}
+    for item in value:
+        if isinstance(item, str) and (tag := " ".join(item.split())) and len(tag.split()) <= max_words:
+            tags.setdefault(tag, None)
+    return list(tags)[:limit]
+
+
 def _llm_identity(model: str, endpoint: str) -> dict[str, Any]:
     """Everything that can change a judgment; no credentials or raw endpoint."""
     url = urlsplit(endpoint)
     service = hashlib.sha256(f"{url.scheme}://{url.hostname}:{url.port}{url.path}".encode()).hexdigest()
     return {"model": model, "service": service, "prompt_version": prompts.PROMPT_VERSION,
             "system": prompts.SYSTEM, "rubric": prompts.RUBRIC, "response_version": RESPONSE_VERSION,
-            "prefilter": PREFILTER_VERSION, "max_tokens": MAX_TOKENS, "temperature": TEMPERATURE}
+            "max_tokens": MAX_TOKENS, "temperature": TEMPERATURE}
 
 
 class LLMClassifier(Classifier):
@@ -201,14 +211,15 @@ class LLMClassifier(Classifier):
             raise ClassificationError("model response is not valid JSON") from None
 
     def classify(self, record: dict[str, Any]) -> Verdict:
-        excluded = prefilter(record)
-        if excluded:
-            return Verdict(label="irrelevant", reason=excluded, method=f"rule:{PREFILTER_VERSION}")
         data = self._call(build_prompt(record))
         reason = data["reason"].strip()
         evidence = data.get("evidence", "").strip()
         if evidence:
             reason = f"{reason} [evidence: {evidence}]"
-        facets = {key: data[key] for key in prompts.FACET_KEYS if key in data}
+        facets = {key: data[key] for key in prompts.FACET_KEYS
+                  if key in data and key not in prompts.TAG_FACET_KEYS}
+        for key in prompts.TAG_FACET_KEYS:
+            if key in data:
+                facets[key] = _tags(data[key])
         return Verdict(label=TIER_TO_LABEL[data["tier"].strip().lower()], reason=reason,
                        method=f"llm:{self.model}@{prompts.PROMPT_VERSION}", facets=facets or None)
